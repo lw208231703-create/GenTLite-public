@@ -65,7 +65,7 @@
 - **2026-11-27 新增未整改（LeadingOE LD-V4-SW1280170590S-UC-G，192.168.1.97，GV 1.2）**：
   - **WRITEMEM 假成功**：ACK status=0、SCD `0x8012_0000`（reserved 非 0、index=0），数据不落地；三种 SCD 布局均复现。WRITEREG/READREG 正常。建议固件实现真正写入 + 正确 ACK，或回 `NOT_IMPLEMENTED`。producer 已按"4 字节走 WRITEREG + 任意 WRITEMEM 失败回退"规避。
   - **小包高帧率丢失**：Mono8 90fps 时 `SCPS=1400` 每帧只交付约 230/961 个 payload 包，`SCPS=8000` 为 165/165；NI-IMAQdx 在 2000 字节包同样大量丢包。UDP 栈计数无接收错误，丢包发生在到主机协议栈之前。建议使用方将 `GevSCPSPacketSize` 设为 4000–8000（NI 测试上限 8000）。producer 侧 2026-11-27 已加规避：§11.7 test packet 不可用时自动回退到 XML 声明的最大包长（cap 8000，见 checklist AG），无需手动设置；相机固件仍建议修 fire test / SCPS 舍入。
-  - **§11.7 fire_test_packet 挂死**（2026-11-27 复测）：默认包长协商写 `SCPS_FIRE_TEST_PACKET` 后相机 ACK 成功但 GVCP 随即失联（ARP/发现/FORCEIP 均无响应，需断电重启）。producer 已规避：GV < 2.0 且 XML 声明了包长上限时跳过 fire 探测、直接用 XML 上限（见 checklist AG.1）；相机固件仍需修复。
+  - **§11.7 fire_test_packet 挂死**（2026-11-27 复测）：默认包长协商写 `SCPS_FIRE_TEST_PACKET` 后相机 ACK 成功但 GVCP 随即失联（ARP/发现/FORCEIP 均无响应，需断电重启）。producer 已规避：GV < 2.0 且 XML 声明了包长上限时跳过 fire 探测、直接用 XML 上限（见 checklist AG.1），真机复验默认路径 `SCPS0=8000`、3/3 帧且不再挂死；相机固件仍需修复。
 - 整改路径选型：保持 1.2（我方补 Q28-3a）或升 3.0（receiver 零改动）
 
 ### P2. 三品牌兼容性矩阵（README M3 条目）

@@ -464,9 +464,15 @@ GV < 2.0 且 XML 声明了包长上限时，默认路径**跳过 §11.7 fire 探
 `cargo test --workspace` = **355 passed / 0 failed**；`cargo check --workspace --all-targets`
 = **0 warning**。
 
-**真机状态**：相机需再次断电重启。恢复后的复验顺序（避免再挂）：
-1) 先 `GENTLITE_GEV_PACKET_SIZE=8000` 固定路径确认相机健康、3/3 帧完整；
-2) 再默认路径确认不再发 fire、SCPS0=8000、3/3 帧完整；
-3) 补 NI/MVS 交叉验证记录（如需要）。此前的写路径修复已在相机在线时完成真机验证（见 AF）。
+**真机复验结果（相机再次断电重启后，2026-11-27）——通过**：
+- 固定包长路径（`GENTLITE_GEV_PACKET_SIZE=8000`）：`SCPS0=8000`，3/3 帧完整、0 incomplete，
+  相机存活；
+- 默认路径（不设包长环境变量，先把 SCPS0 重置为 1400 模拟出厂态）：guard 生效、未发 fire，
+  `SCPS0` 自动落到 **8000**，3/3 帧完整，相机存活；重复一次仍 3/3 帧；
+- 写路径复验：4 字节写 ExposureTime 1000→2000 读回一致并还原；8 字节 Width+Height
+  走 WRITEREG 回退成功，值不变；
+- 结论：**SDK 对该自研相机已开箱即用兼容**（发现/打开/XML、4B/8B 写、默认包长协商、
+  1280×1024 采集全部通过）。相机侧遗留固件问题（WRITEMEM 假成功、fire_test_packet 挂死、
+  小包发送丢包）已由 SDK 规避，仍建议厂家修复。
 
 
