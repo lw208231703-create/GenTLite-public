@@ -33,10 +33,12 @@
 //! and before the receiver thread spawns — the spec's "after open, before
 //! regular streaming" window. `GENTLITE_GEV_PACKET_SIZE` overrides:
 //! unset/0 = negotiate, >0 = fixed size (written and read back, no test
-//! packet — QoI: the operator override is trusted). When the test-packet
-//! search yields nothing (a 1.2 camera may accept the SCPSx writes but never
-//! return a usable test packet), the XML-declared maximum packet size is
-//! tried first (capped at 8 KiB), then the XML/factory current value.
+//! packet — QoI: the operator override is trusted). The test-packet search
+//! is skipped for legacy (< 2.0) devices whose XML declares a maximum:
+//! firing a test packet can hang such firmware (real 1.2 camera needed a
+//! power cycle), and the XML maximum (capped at 8 KiB) is a safe size
+//! without firing anything. When the test-packet search yields nothing, the
+//! XML maximum is tried first, then the XML/factory current value.
 //! Details: [`open_channel`].
 //!
 //! A-tier host-side tuning (spec-silent, QoI — docs/20-design/gige-100g-rx-design.md
@@ -504,6 +506,7 @@ fn open_channel(
     port: u16,
     socket: &UdpSocket,
     test_data_supported: bool,
+    spec_version_major: u16,
     xml_packet_size: Option<u32>,
     xml_packet_size_max: Option<u32>,
 ) -> GentlResult<()> {
@@ -522,14 +525,36 @@ fn open_channel(
                 "stream channel {x} did not open (SCPx host_port reads back 0)"
             )));
         }
-        // Unset/0 env = 11.7 test-packet search; >0 = fixed size. A 1.2
-        // camera may accept the SCPSx writes but never return a usable
-        // test packet: fall back to the XML-declared maximum (capped), then
-        // the XML/factory current value.
+        // Unset/0 env = 11.7 test-packet search; >0 = fixed size. The search
+        // is skipped for legacy (< 2.0) devices whose XML declares a maximum:
+        // some 1.2 firmware mishandles `fire_test_packet` so badly that
+        // firing one hangs the GVCP stack until power-cycle (real LeadingOE
+        // camera, 2026-11-27). In the skipped case the XML maximum (capped) is
+        // used directly; the search remains the fallback when XML is silent.
         let selected = match desired_packet_size() {
-            0 => negotiate_packet_size(c, x, socket, test_data_supported).or_else(|| {
-                fallback_packet_size(c, x, factory_scps, xml_packet_size, xml_packet_size_max)
-            }),
+            0 => {
+                let start_with_search =
+                    test_packet_search_allowed(spec_version_major, xml_packet_size_max);
+                if start_with_search {
+                    negotiate_packet_size(c, x, socket, test_data_supported).or_else(|| {
+                        fallback_packet_size(
+                            c,
+                            x,
+                            factory_scps,
+                            xml_packet_size,
+                            xml_packet_size_max,
+                        )
+                    })
+                } else {
+                    fallback_packet_size(
+                        c,
+                        x,
+                        factory_scps,
+                        xml_packet_size,
+                        xml_packet_size_max,
+                    )
+                }
+            }
             fixed => fixed_packet_size(c, x, fixed),
         };
         if selected.is_none() {
@@ -546,6 +571,23 @@ fn open_channel(
         let _ = c.write_reg(registers::scp(x), registers::scp_make(0));
     }
     result
+}
+
+/// Whether the §11.7 test-packet search should run before using the XML
+/// packet-size hints.
+///
+/// Firing a test packet is not harmless on every device: a real LeadingOE
+/// GV 1.2 camera acknowledges the SCPSx fire write and then stops answering
+/// GVCP entirely (power-cycle required), and its test packet never arrives.
+/// Such legacy devices are also exactly the ones whose XML usually carries a
+/// static maximum, which is a safe packet size without firing anything.
+/// The search stays enabled for modern devices and for legacy devices whose
+/// XML declares no maximum (no better information is available there).
+fn test_packet_search_allowed(
+    spec_version_major: u16,
+    xml_packet_size_max: Option<u32>,
+) -> bool {
+    !(spec_version_major < 2 && xml_packet_size_max.is_some())
 }
 
 fn fallback_packet_size(
@@ -752,6 +794,7 @@ impl GevDataStream {
             let local_ip = local_ip_for(Ipv4Addr::from(device.discovery.current_ip))?;
             let rx_affinity = desired_rx_affinity();
             let test_data_supported = device.test_data_supported;
+            let spec_version_major = device.discovery.spec_version_major;
             // §16.7 (R-197ca): resend only when the device declares the
             // PACKETRESEND capability and the operator did not switch it off.
             let resend_cfg = crate::gvsp_receiver::ResendConfig {
@@ -786,6 +829,7 @@ impl GevDataStream {
                         port,
                         &channels[idx].socket,
                         test_data_supported,
+                        spec_version_major,
                         hint,
                         hint_max,
                     )
@@ -1052,6 +1096,19 @@ mod tests {
             });
         assert_eq!(selected, Some(8000));
         assert_eq!(tried, vec![8000]);
+    }
+
+    /// Firing a §11.7 test packet is skipped for legacy devices that declare
+    /// a maximum (the real 1.2 camera hangs until power-cycle on fire writes);
+    /// modern devices and legacy devices without an XML maximum still use the
+    /// spec search.
+    #[test]
+    fn test_packet_search_is_skipped_for_risky_devices() {
+        assert!(!test_packet_search_allowed(1, Some(8000)));
+        assert!(test_packet_search_allowed(2, Some(8000)));
+        assert!(test_packet_search_allowed(3, Some(8000)));
+        // No XML maximum: the search is the only way to learn a size.
+        assert!(test_packet_search_allowed(1, None));
     }
 
     /// No XML hint: the factory size is still tried.

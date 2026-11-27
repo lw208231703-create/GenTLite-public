@@ -446,9 +446,27 @@ test packet 永不到达（旧固件 Q35 类问题），协商返回 None 后旧
 **验证**：`gentl-gige` 54 项通过；`cargo test --workspace` = **354 passed / 0 failed**；
 `cargo check --workspace --all-targets` = **0 warning**。
 
-**真机复验状态：被相机掉线打断**。复验前相机突然不可达：ARP Incomplete、广播发现无回包、
-FORCEIP 软复位（static IP=0，R-151cd 式，MAC 00:30:53:9b:db:74）也无响应；主机侧链路仍
-1Gbps Up（可能相机断电/拔线，或固件挂死），软件侧无法再恢复。**待相机断电重启后**：
-1) 不设 `GENTLITE_GEV_PACKET_SIZE` 跑采集，确认 SCPS0 自动落在 8000 且 3/3 帧完整；
-2) 再补一次 NI/MVS 交叉验证记录。此前的写路径修复已在相机在线时完成真机验证（见 AF）。
+**真机复验（相机断电重启恢复后）发现新问题：fire_test_packet 会挂死相机**：
+
+- 恢复后先把 SCPS0 写回 1400 模拟出厂态（XML max 读回 8000），不设 `GENTLITE_GEV_PACKET_SIZE`
+  跑默认路径：4 字节写 OK、`DSStartAcquisition` 返回成功，但**紧接着对 SCP0/ACQ 的读全部
+  `-1011` 超时**；随后相机再次 ARP Incomplete、广播发现无回包、FORCEIP 软复位无响应，
+  只能再断电。
+- 与"固定 8000 包长"路径（已验证可采）对比，默认路径唯一多出的动作是 §11.7 test-packet
+  探测，其中会写 `SCPS_FIRE_TEST_PACKET`。定位：**该 1.2 固件收到 fire 写后 ACK 成功但
+  GVCP 随即挂死**（旧 Q35 的 fire 缺陷在新固件上表现为挂死）。这是相机固件缺陷，但默认
+  路径对这类设备不安全，必须由 producer 规避。
+
+**AG.1 追加修复**：新增 `test_packet_search_allowed(spec_major, xml_max)`——
+GV < 2.0 且 XML 声明了包长上限时，默认路径**跳过 §11.7 fire 探测**，直接走 XML 上限
+（cap 8000）→ XML 当前值 → 出厂值；现代设备与 XML 无上限的旧设备仍走 §11.7。新增单测
+`test_packet_search_is_skipped_for_risky_devices`。验证：`gentl-gige` 55 项通过；
+`cargo test --workspace` = **355 passed / 0 failed**；`cargo check --workspace --all-targets`
+= **0 warning**。
+
+**真机状态**：相机需再次断电重启。恢复后的复验顺序（避免再挂）：
+1) 先 `GENTLITE_GEV_PACKET_SIZE=8000` 固定路径确认相机健康、3/3 帧完整；
+2) 再默认路径确认不再发 fire、SCPS0=8000、3/3 帧完整；
+3) 补 NI/MVS 交叉验证记录（如需要）。此前的写路径修复已在相机在线时完成真机验证（见 AF）。
+
 
