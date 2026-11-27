@@ -418,3 +418,37 @@ XML 声明的 64 位整值、8 字节写落址）；`virtual/u3v` 1 项同规则
 **相机侧遗留（非本仓库，已记录）**：WRITEMEM 假成功；小包（SCPS≤2000）高帧率发送丢包
 （Mono8 90fps、SCPS=1400 时每帧仅交付约 24% payload 包；SCPS=8000 全交付）。使用方应将
 `GevSCPSPacketSize` 设为 4000–8000。
+
+## AG. 2026-11-27 真机追加：§11.7 协商失败时回退到 XML 声明的最大包长
+
+**触发**：同一天用"不设包长环境变量"的默认路径复测自研 LD-V4（GV 1.2）：
+`DSStartAcquisition` 成功，但 0 帧交付；相机侧读回 `SCPS0=1400`。该相机 §11.7 的
+test packet 永不到达（旧固件 Q35 类问题），协商返回 None 后旧的回退链只用
+"XML 当前值 / 出厂值"（都是 1400）——Mono8 90fps 下相机在 1400 包长每帧仅交付约
+24% payload 包（此前 raw 实测 230/961），整帧全部不完整 → 消费端 0 帧。
+
+**取证**：
+- 相机 XML `GevSCPSPacketSize` 的 `<pMax>` 指向 `GevSCPSMax_Reg`（0x10000068），
+  读回 **8000**；`<pMin>` `GevSCPSMin_Reg`（0x10000064）= 256。
+- §11.7 探针在本机无法求上限：写 SCPS0=65535/0/8000/16000 读回原值（不回读钳制，
+  与 R-562st 的"设备可舍入"预期不符），所以只能靠 XML 声明。
+- NI-IMAQdx 同日验证 Maximum Packet Size = 8000，且 8000 包长下 90fps 全帧可收；
+  MVS 计算 OptimalPacketSize = 8164。
+
+**修复**（`gentl/gige/src/{device,stream}.rs`）：
+- `GevDevice::stream_packet_size_hints()` 一次 XML 解析同时给出
+  `(当前/出厂值, XML 声明上限)`（替代旧的单一 `stream_packet_size_hint`）。
+- §11.7 协商返回 None 时，回退顺序改为 **XML 上限（QoI cap 8000）→ XML 当前值 →
+  出厂值**；`first_accepted_packet_size` 改为任意候选迭代器，新增
+  `packet_fallback_prefers_xml_max` 单测（8000 vs 1400 vs 576 的优先序）。
+- 仍保留 `GENTLITE_GEV_PACKET_SIZE` 固定覆盖（不受影响）。
+
+**验证**：`gentl-gige` 54 项通过；`cargo test --workspace` = **354 passed / 0 failed**；
+`cargo check --workspace --all-targets` = **0 warning**。
+
+**真机复验状态：被相机掉线打断**。复验前相机突然不可达：ARP Incomplete、广播发现无回包、
+FORCEIP 软复位（static IP=0，R-151cd 式，MAC 00:30:53:9b:db:74）也无响应；主机侧链路仍
+1Gbps Up（可能相机断电/拔线，或固件挂死），软件侧无法再恢复。**待相机断电重启后**：
+1) 不设 `GENTLITE_GEV_PACKET_SIZE` 跑采集，确认 SCPS0 自动落在 8000 且 3/3 帧完整；
+2) 再补一次 NI/MVS 交叉验证记录。此前的写路径修复已在相机在线时完成真机验证（见 AF）。
+

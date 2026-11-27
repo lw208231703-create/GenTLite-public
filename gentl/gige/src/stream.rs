@@ -33,8 +33,11 @@
 //! and before the receiver thread spawns — the spec's "after open, before
 //! regular streaming" window. `GENTLITE_GEV_PACKET_SIZE` overrides:
 //! unset/0 = negotiate, >0 = fixed size (written and read back, no test
-//! packet — QoI: the operator override is trusted). Details:
-//! [`open_channel`].
+//! packet — QoI: the operator override is trusted). When the test-packet
+//! search yields nothing (a 1.2 camera may accept the SCPSx writes but never
+//! return a usable test packet), the XML-declared maximum packet size is
+//! tried first (capped at 8 KiB), then the XML/factory current value.
+//! Details: [`open_channel`].
 //!
 //! A-tier host-side tuning (spec-silent, QoI — docs/20-design/gige-100g-rx-design.md
 //! §8): a deep SO_RCVBUF on every stream socket (`GENTLITE_GEV_RCVBUF_KB`,
@@ -97,6 +100,11 @@ const PROBE_MAX: u32 = 65_535;
 /// covers a slow link with margin while keeping the search (≈17 probes)
 /// around two seconds.
 const TEST_PACKET_TIMEOUT: Duration = Duration::from_millis(100);
+/// QoI cap for the no-test-packet fallback when the XML declares a larger
+/// maximum: 8 KiB is the largest total packet size NI-IMAQdx validated on
+/// common 1 GbE cameras, and larger values only add IP-fragmentation risk on
+/// default-MTU hosts. A device-declared maximum below the cap is used as-is.
+const FALLBACK_PACKET_SIZE_CAP: u32 = 8000;
 
 /// Requested SCPSx total packet size (IP+UDP+GVSP headers included) from
 /// `GENTLITE_GEV_PACKET_SIZE`. Unset, 0, or unparseable: 0 = §11.7
@@ -497,6 +505,7 @@ fn open_channel(
     socket: &UdpSocket,
     test_data_supported: bool,
     xml_packet_size: Option<u32>,
+    xml_packet_size_max: Option<u32>,
 ) -> GentlResult<()> {
     if registers::scp_host_port(c.read_reg(registers::scp(x))?) != 0 {
         c.write_reg(registers::scp(x), registers::scp_make(0))?;
@@ -515,10 +524,12 @@ fn open_channel(
         }
         // Unset/0 env = 11.7 test-packet search; >0 = fixed size. A 1.2
         // camera may accept the SCPSx writes but never return a usable
-        // test packet: restore the XML/factory value in that case.
+        // test packet: fall back to the XML-declared maximum (capped), then
+        // the XML/factory current value.
         let selected = match desired_packet_size() {
-            0 => negotiate_packet_size(c, x, socket, test_data_supported)
-                .or_else(|| fallback_packet_size(c, x, factory_scps, xml_packet_size)),
+            0 => negotiate_packet_size(c, x, socket, test_data_supported).or_else(|| {
+                fallback_packet_size(c, x, factory_scps, xml_packet_size, xml_packet_size_max)
+            }),
             fixed => fixed_packet_size(c, x, fixed),
         };
         if selected.is_none() {
@@ -542,11 +553,18 @@ fn fallback_packet_size(
     x: u32,
     factory_scps: Option<u32>,
     xml_packet_size: Option<u32>,
+    xml_packet_size_max: Option<u32>,
 ) -> Option<u32> {
     let factory_size = factory_scps.map(registers::scps_packet_size);
-    let granted = first_accepted_packet_size([xml_packet_size, factory_size], |size| {
-        fixed_packet_size(c, x, size)
-    });
+    // The XML maximum first (capped): when the test packet never arrives this
+    // is the only spec-declared hint of what the device can carry, and a
+    // too-small factory stride can make the camera drop payload packets at
+    // high frame rates (real 1.2 camera: factory 1400, XML max 8000).
+    let xml_max = xml_packet_size_max.map(|size| size.min(FALLBACK_PACKET_SIZE_CAP));
+    let granted =
+        first_accepted_packet_size([xml_max, xml_packet_size, factory_size], |size| {
+            fixed_packet_size(c, x, size)
+        });
     if granted.is_none() {
         if let Some(raw) = factory_scps {
             let _ = c.write_reg(registers::scps(x), raw);
@@ -558,10 +576,10 @@ fn fallback_packet_size(
 /// Try packet-size candidates in order, returning the first one the
 /// device accepts. Candidates at or below the legacy header budget cannot
 /// carry a payload byte and are skipped. This is deliberately separate
-/// from the GVCP writes so the preference order (XML before factory) and
-/// the all-failed case are unit-testable without a device.
+/// from the GVCP writes so the preference order (XML maximum, XML current,
+/// factory) and the all-failed case are unit-testable without a device.
 fn first_accepted_packet_size(
-    candidates: [Option<u32>; 2],
+    candidates: impl IntoIterator<Item = Option<u32>>,
     mut try_size: impl FnMut(u32) -> Option<u32>,
 ) -> Option<u32> {
     candidates
@@ -740,10 +758,10 @@ impl GevDataStream {
                 enabled: device.packet_resend_supported && desired_resend(),
                 frame_retention: desired_frame_retention(),
             };
-            // Read the XML's factory/default packet size before any test
-            // packet search writes SCPSx. Used only as the channel-0
+            // Read the XML's factory/default and maximum packet size before
+            // any test packet search writes SCPSx. Used only as the channel-0
             // fallback; other channels keep their own factory value.
-            let xml_packet_size = device.stream_packet_size_hint();
+            let (xml_packet_size, xml_packet_size_max) = device.stream_packet_size_hints();
             let channels = self.channels.lock().unwrap();
             let mut opened = 0usize;
             let mut first_err: Option<GentlError> = None;
@@ -755,6 +773,7 @@ impl GevDataStream {
                     .map_err(GentlError::from)?
                     .port();
                 let hint = if x == 0 { xml_packet_size } else { None };
+                let hint_max = if x == 0 { xml_packet_size_max } else { None };
                 let res = {
                     let c = self
                         .control
@@ -768,6 +787,7 @@ impl GevDataStream {
                         &channels[idx].socket,
                         test_data_supported,
                         hint,
+                        hint_max,
                     )
                 };
                 match res {
@@ -1016,6 +1036,22 @@ mod tests {
         });
         assert_eq!(selected, Some(1448));
         assert_eq!(tried, vec![9000, 1448]);
+    }
+
+    /// When the §11.7 test packet never arrives, the XML-declared maximum is
+    /// tried before the XML current value and the factory stride. Real 1.2
+    /// camera (2026-11-27): factory 1400, XML max 8000; the factory stride
+    /// lost most payload packets at 90 fps.
+    #[test]
+    fn packet_fallback_prefers_xml_max() {
+        let mut tried = Vec::new();
+        let selected =
+            first_accepted_packet_size([Some(8000), Some(1400), Some(576)], |size| {
+                tried.push(size);
+                Some(size)
+            });
+        assert_eq!(selected, Some(8000));
+        assert_eq!(tried, vec![8000]);
     }
 
     /// No XML hint: the factory size is still tried.

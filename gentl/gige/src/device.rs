@@ -177,30 +177,43 @@ impl GevDevice {
         crate::payload::decode_payload_value(&reg, &bytes)
     }
 
-    /// Packet size advertised by the device XML before §11.7 negotiation.
+    /// Packet sizes advertised by the device XML before §11.7 negotiation:
+    /// `(current/default GevSCPSPacketSize, XML-declared maximum)`.
     ///
-    /// This is the fallback for devices whose test-packet search fails (a
-    /// 1.2 camera may accept the SCPSx writes but never return a usable
-    /// test packet). Reading the XML's `GevSCPSPacketSize` register before
-    /// the search preserves the factory/default value so the caller can
-    /// restore it instead of leaving SCPSx at a probe value.
-    pub fn stream_packet_size_hint(&self) -> Option<u32> {
-        let url = {
-            let client = self.client.lock().ok()?;
-            client.xml_url().ok()?
+    /// The current value is the fallback that preserves the factory/default
+    /// stride; the maximum is the last resort for devices whose test-packet
+    /// search fails (a 1.2 camera may accept the SCPSx writes but never return
+    /// a usable test packet, and its factory stride can be far too small for
+    /// the frame rate → camera-side packet drops). Reading both before the
+    /// search also lets the caller restore the factory value instead of
+    /// leaving SCPSx at a probe value.
+    pub fn stream_packet_size_hints(&self) -> (Option<u32>, Option<u32>) {
+        let read_feature = |reg: Option<crate::payload::PayloadReg>| -> Option<u32> {
+            let reg = reg?;
+            let mut bytes = vec![0u8; reg.length];
+            self.read_mem(u64::from(reg.address), &mut bytes).ok()?;
+            let value = crate::payload::decode_payload_value(&reg, &bytes)?;
+            let size = (value as u32) & gentl_gvcp::registers::SCPS_SIZE_MASK;
+            (size > gentl_gvcp::gvsp::GVSP_LEGACY_HEADERS_OVERHEAD).then_some(size)
         };
-        if !url.starts_with("local:") && !url.starts_with("Local:") {
-            return None;
-        }
-        let xml = crate::payload::fetch_xml(&url, |addr, buf| self.read_mem(u64::from(addr), buf))?;
-        let text = String::from_utf8_lossy(&xml);
-        let defaults = crate::payload::parse_stream_defaults(&text);
-        let reg = defaults.packet_size?;
-        let mut bytes = vec![0u8; reg.length];
-        self.read_mem(u64::from(reg.address), &mut bytes).ok()?;
-        let value = crate::payload::decode_payload_value(&reg, &bytes)?;
-        let size = (value as u32) & gentl_gvcp::registers::SCPS_SIZE_MASK;
-        (size > gentl_gvcp::gvsp::GVSP_LEGACY_HEADERS_OVERHEAD).then_some(size)
+        let hints = (|| {
+            let url = {
+                let client = self.client.lock().ok()?;
+                client.xml_url().ok()?
+            };
+            if !url.starts_with("local:") && !url.starts_with("Local:") {
+                return None;
+            }
+            let xml =
+                crate::payload::fetch_xml(&url, |addr, buf| self.read_mem(u64::from(addr), buf))?;
+            let text = String::from_utf8_lossy(&xml);
+            let defaults = crate::payload::parse_stream_defaults(&text);
+            Some((
+                read_feature(defaults.packet_size),
+                read_feature(defaults.packet_size_max),
+            ))
+        })();
+        hints.unwrap_or((None, None))
     }
 
     fn payload_reg(&self) -> Option<crate::payload::PayloadReg> {
