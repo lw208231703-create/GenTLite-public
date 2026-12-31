@@ -86,7 +86,7 @@ impl DeviceEvents {
             }
             let module = Arc::new(DeviceEventModule {
                 event_type,
-                queue: Arc::new(EventQueue::new()),
+                queue: Arc::new(EventQueue::with_capacity_limit(1024)),
             });
             modules.insert(event_type, Arc::clone(&module));
             module
@@ -134,6 +134,16 @@ impl DeviceEvents {
                 module.queue.mark_dead();
             }
             modules.clear();
+        }
+    }
+
+    /// Fatal device failure (e.g. control ownership lost): abort every
+    /// current and future `EventGetData` waiter with GC_ERR_ABORT.
+    pub fn abort_all(&self) {
+        if let Ok(modules) = self.modules.lock() {
+            for module in modules.values() {
+                module.queue.abort_all();
+            }
         }
     }
 
@@ -208,13 +218,19 @@ impl DeviceEvents {
         let thread_stop = Arc::clone(&stop);
         let modules = Arc::clone(&self.modules);
         let name = format!("gev-message-{camera_ip}");
+        let expected_ip = std::net::IpAddr::V4(camera_ip);
         let thread = thread::Builder::new()
             .name(name)
             .spawn(move || {
                 let mut buf = [0u8; 65536];
                 while !thread_stop.load(Ordering::Relaxed) {
-                    match socket.recv(&mut buf) {
-                        Ok(n) => {
+                    match socket.recv_from(&mut buf) {
+                        Ok((n, src)) => {
+                            // Ignore message-channel spoofing/foreign traffic:
+                            // only datagrams from the opened device are events.
+                            if src.ip() != expected_ip {
+                                continue;
+                            }
                             let Some(events) = decode_message_events(&buf[..n]) else {
                                 continue;
                             };

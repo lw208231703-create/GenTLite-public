@@ -363,6 +363,19 @@ fn data_stream_end_to_end() {
             GC_ERR_SUCCESS
         );
         assert_eq!(got_pf, u64::from(PF), "BUFFER_INFO_PIXELFORMAT");
+        let mut pf_ns = 0u64;
+        assert_eq!(
+            DSGetBufferInfo(ds, nd.buffer_handle, 21, &mut dtype, (&mut pf_ns as *mut u64).cast(), &mut size),
+            GC_ERR_SUCCESS
+        );
+        assert_eq!(pf_ns, 4, "PIXELFORMAT_NAMESPACE_PFNC_32BIT (GenTL 1.6 §6.4.4.6)");
+        let mut larger = 1u8;
+        let mut larger_size = 1usize;
+        assert_eq!(
+            DSGetBufferInfo(ds, nd.buffer_handle, 29, &mut dtype, (&mut larger as *mut u8).cast(), &mut larger_size),
+            GC_ERR_SUCCESS
+        );
+        assert_eq!(larger, 0, "normal frame fits the announced buffer");
         let mut ts = 0u64;
         assert_eq!(
             DSGetBufferInfo(ds, nd.buffer_handle, 3, &mut dtype, (&mut ts as *mut u64).cast(), &mut size),
@@ -665,10 +678,99 @@ fn data_stream_end_to_end() {
         p_buffer: ptr::null_mut(),
         i_size: 0,
     }];
+    let mut cross_type: InfoDataType = 0;
+    let mut cross_size = 0usize;
+    // Force a non-success prior last error, then verify the stacked call
+    // preserves it verbatim while reporting NOT_IMPLEMENTED per entry.
+    assert_eq!(
+        DSGetBufferInfo(ds, ptr::null_mut(), 9, &mut cross_type, ptr::null_mut(), &mut cross_size),
+        GC_ERR_INVALID_HANDLE
+    );
     assert_eq!(
         DSGetBufferPartInfoStacked(ds, handles[0], part.as_mut_ptr(), 1),
+        GC_ERR_SUCCESS,
+        "per-entry part results do not fail the stacked call (§6.3.5.18)"
+    );
+    assert_eq!(part[0].i_result, GC_ERR_NOT_IMPLEMENTED);
+    assert_eq!(
+        GCGetLastError(&mut after_code, ptr::null_mut(), &mut after_size),
+        GC_ERR_SUCCESS
+    );
+    assert_eq!(
+        after_code, GC_ERR_INVALID_HANDLE,
+        "stacked per-entry NOT_IMPLEMENTED must not change GCGetLastError"
+    );
+    assert_eq!(
+        DSGetBufferPartInfoStacked(ds, handles[0], part.as_mut_ptr(), 0),
+        GC_ERR_INVALID_PARAMETER
+    );
+    assert_eq!(
+        DSGetBufferPartInfoStacked(ptr::null_mut(), handles[0], part.as_mut_ptr(), 1),
+        GC_ERR_INVALID_HANDLE
+    );
+    assert_eq!(
+        DSGetBufferPartInfo(handles[0], handles[0], 0, 0, &mut cross_type, ptr::null_mut(), &mut cross_size),
+        GC_ERR_INVALID_HANDLE
+    );
+    assert_eq!(
+        DSGetBufferPartInfo(ds, handles[0], 0, 0, &mut cross_type, ptr::null_mut(), &mut cross_size),
+        GC_ERR_NOT_IMPLEMENTED
+    );
+
+    // Cross-module event handles and unsupported event source module types:
+    // wrong module type -> INVALID_HANDLE; right module, unsupported event
+    // type -> NOT_IMPLEMENTED (GenTL 1.6 §6.3.7).
+    let mut wrong_ev: EventHandle = ptr::null_mut();
+    assert_eq!(
+        GCRegisterEvent(port_h, 1, &mut wrong_ev),
+        GC_ERR_INVALID_HANDLE
+    );
+    assert_eq!(
+        GCRegisterEvent(dev, 1, &mut wrong_ev),
         GC_ERR_NOT_IMPLEMENTED,
-        "buffer parts are not implemented as a whole call"
+        "DEVICE supports REMOTE_DEVICE, not NEW_BUFFER"
+    );
+    assert_eq!(
+        GCRegisterEvent(ds, EVENT_REMOTE_DEVICE, &mut wrong_ev),
+        GC_ERR_NOT_IMPLEMENTED,
+        "DataStream supports NEW_BUFFER, not REMOTE_DEVICE"
+    );
+    assert_eq!(GCUnregisterEvent(port_h, 1), GC_ERR_INVALID_HANDLE);
+    assert_eq!(EventFlush(port_h), GC_ERR_INVALID_HANDLE);
+    assert_eq!(EventKill(ds), GC_ERR_INVALID_HANDLE);
+    assert_eq!(
+        EventGetInfo(port_h, 0, &mut cross_type, ptr::null_mut(), &mut cross_size),
+        GC_ERR_INVALID_HANDLE
+    );
+    let mut cross_buf = [0u8; 32];
+    assert_eq!(
+        EventGetData(port_h, cross_buf.as_mut_ptr().cast(), &mut cross_size, 0),
+        GC_ERR_INVALID_HANDLE
+    );
+    assert_eq!(
+        EventGetDataInfo(
+            ds,
+            cross_buf.as_ptr().cast(),
+            cross_buf.len(),
+            0,
+            &mut cross_type,
+            ptr::null_mut(),
+            &mut cross_size
+        ),
+        GC_ERR_INVALID_HANDLE
+    );
+    assert_eq!(
+        EventGetDataInfo(
+            ev,
+            cross_buf.as_ptr().cast(),
+            cross_buf.len(),
+            0,
+            &mut cross_type,
+            ptr::null_mut(),
+            &mut cross_size
+        ),
+        GC_ERR_NOT_IMPLEMENTED,
+        "EVENT_NEW_BUFFER handle is valid but has no EVENT_DATA_INFO commands"
     );
 
     // EventFlush empties the queue; GCUnregisterEvent invalidates it.

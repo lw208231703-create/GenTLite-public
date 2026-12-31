@@ -11,3 +11,6 @@ edition.workspace = true
 # machinery itself is transport-agnostic.
 gentl-core = { path = "../../gentl/core" }
 gentl-gvcp = { path = "../../gentl/gvcp" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

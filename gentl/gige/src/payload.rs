@@ -16,11 +16,11 @@
 //! the resolver cannot follow leaves the value unknown (0) until the first
 //! GVSP leader, which is the pre-existing behavior.
 //!
-//! Supported First URL schemes are the ones the deployment uses:
-//! `local:<name>;<addr hex>;<len hex>` (GigE Vision §14.1.1), with
-//! transparent zip decompression (camera XML is commonly served as a zip
-//! manifest). `http:`/`file:` URLs are not fetched; those devices keep the
-//! first-leader fallback.
+//! Supported First URL schemes (scheme names compared ASCII
+//! case-insensitively): `local:<name>;<addr hex>;<len hex>` (GigE Vision
+//! §14.1.1) and local `file:` URLs, both with transparent zip decompression
+//! (camera XML is commonly served as a zip manifest). `http:` URLs are not
+//! fetched; those devices keep the first-leader fallback.
 
 use std::io::Read as _;
 
@@ -41,29 +41,104 @@ pub struct PayloadReg {
     pub mask: Option<(u8, u8)>,
 }
 
-/// Parse `local:<name>;<addr hex>;<len hex>` (§14.1.1) and read the blob.
-/// Returns `None` for any other scheme or a failed read.
+fn strip_scheme_ci<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    let prefix = url.get(..scheme.len())?;
+    prefix
+        .eq_ignore_ascii_case(scheme)
+        .then(|| &url[scheme.len()..])
+}
+
+/// Whether `url` uses a scheme `fetch_xml` can retrieve (`local:` or `file:`).
+pub fn is_supported_xml_url(url: &str) -> bool {
+    strip_scheme_ci(url, "local:").is_some() || strip_scheme_ci(url, "file:").is_some()
+}
+
+/// Parse `local:<name>;<addr hex>;<len hex>` (§14.1.1) or a `file:` URL and
+/// read the XML blob. Returns `None` for unsupported schemes, failed reads
+/// or oversized files.
 pub fn fetch_xml<F>(url: &str, read_mem: F) -> Option<Vec<u8>>
 where
     F: Fn(u32, &mut [u8]) -> gentl_core::GentlResult<()>,
 {
-    let rest = url
-        .strip_prefix("local:")
-        .or_else(|| url.strip_prefix("Local:"))?;
-    let mut parts = rest.split(';');
-    let name = parts.next()?.trim();
-    let address = parse_hex_u32(parts.next()?)?;
-    let length = parse_hex_u32(parts.next()?)?;
-    if length == 0 || length as usize > MAX_XML_BYTES {
+    if let Some(rest) = strip_scheme_ci(url, "local:") {
+        let mut parts = rest.split(';');
+        let name = parts.next()?.trim();
+        let address = parse_hex_u32(parts.next()?)?;
+        let length = parse_hex_u32(parts.next()?)?;
+        if length == 0 || length as usize > MAX_XML_BYTES {
+            return None;
+        }
+        let mut data = vec![0u8; length as usize];
+        read_mem(address, &mut data).ok()?;
+        if name.to_ascii_lowercase().ends_with(".zip") || data.starts_with(b"PK\x03\x04") {
+            return unzip_single_xml(&data);
+        }
+        return Some(data);
+    }
+
+    if let Some(rest) = strip_scheme_ci(url, "file:") {
+        let (path, is_zip_name) = file_url_to_path(rest)?;
+        let data = std::fs::read(path).ok()?;
+        if data.len() > MAX_XML_BYTES {
+            return None;
+        }
+        if is_zip_name || data.starts_with(b"PK\x03\x04") {
+            return unzip_single_xml(&data);
+        }
+        return Some(data);
+    }
+
+    None
+}
+
+/// Convert `file:///C:/...`, `file://localhost/...` or `file:path` to a
+/// local path, decoding `%XX` escapes. Only an empty authority or
+/// `localhost` is accepted. Returns `(path, ends_in_zip)`.
+fn file_url_to_path(rest: &str) -> Option<(std::path::PathBuf, bool)> {
+    let raw_path = if let Some(after_slashes) = rest.strip_prefix("//") {
+        let (host, tail) = match after_slashes.find('/') {
+            Some(slash) => (&after_slashes[..slash], &after_slashes[slash..]),
+            None => (after_slashes, ""),
+        };
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        tail.to_owned()
+    } else {
+        rest.to_owned()
+    };
+    if raw_path.is_empty() {
         return None;
     }
-    let mut data = vec![0u8; length as usize];
-    read_mem(address, &mut data).ok()?;
-    if name.to_ascii_lowercase().ends_with(".zip") || data.starts_with(b"PK\x03\x04") {
-        unzip_single_xml(&data)
-    } else {
-        Some(data)
+    let bytes = raw_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            decoded.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
     }
+    let mut path_str = String::from_utf8(decoded).ok()?;
+    if path_str.contains('\0') {
+        return None;
+    }
+    // `file:///C:/...` yields `/C:/...`; strip the extra leading slash on a
+    // Windows drive-letter path while keeping POSIX `/tmp/...` absolute.
+    let b = path_str.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        path_str.remove(0);
+    }
+    let is_zip = path_str.to_ascii_lowercase().ends_with(".zip");
+    Some((std::path::PathBuf::from(path_str), is_zip))
 }
 
 /// Resolve `PayloadSize` from the device XML. `None` means the document has
@@ -481,6 +556,78 @@ mod tests {
         })
         .expect("local blob");
         assert_eq!(data, &xml[..0x2c]);
+    }
+
+    #[test]
+    fn local_scheme_is_ascii_case_insensitive() {
+        assert!(is_supported_xml_url("LOCAL:cam.xml;1000;10"));
+        assert!(is_supported_xml_url("File:///tmp/cam.xml"));
+        assert!(is_supported_xml_url("file:cam.xml"));
+        assert!(!is_supported_xml_url("http://127.0.0.1/cam.xml"));
+        let xml = b"<RegisterDescription/>";
+        let url = format!("LOCAL:cam.xml;2000;{:x}", xml.len());
+        let out = fetch_xml(&url, |addr, buf| {
+            assert_eq!(addr, 0x2000);
+            assert_eq!(buf.len(), xml.len());
+            buf.copy_from_slice(xml);
+            Ok(())
+        });
+        assert_eq!(out.as_deref(), Some(xml.as_slice()));
+    }
+
+    #[test]
+    fn file_url_reads_local_xml_with_percent_decoding() {
+        let dir = std::env::temp_dir().join(format!(
+            "gentl-gige-file-url-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_name = format!("cam desc {}.xml", std::process::id());
+        let path = dir.join(&file_name);
+        let xml = b"<RegisterDescription><Group>ok</Group></RegisterDescription>";
+        std::fs::write(&path, xml).unwrap();
+
+        let drive_path = path.to_string_lossy().replace('\\', "/");
+        let slash_prefixed = if cfg!(windows) {
+            format!("/{drive_path}")
+        } else {
+            drive_path.clone()
+        };
+        let url = format!("file://localhost{slash_prefixed}").replace(' ', "%20");
+        assert!(is_supported_xml_url(&url));
+        let out = fetch_xml(&url, |_, _| unreachable!("file scheme never calls read_mem"));
+        assert_eq!(out.as_deref(), Some(xml.as_slice()));
+
+        let bare_url = format!("FILE:{}", path.display()).replace(' ', "%20");
+        let out_local = fetch_xml(&bare_url, |_, _| unreachable!());
+        assert_eq!(out_local.as_deref(), Some(xml.as_slice()));
+        assert!(fetch_xml("file://remotehost/cam.xml", |_, _| Ok(())).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_url_reads_zipped_xml_by_magic_or_extension() {
+        let dir = std::env::temp_dir().join(format!(
+            "gentl-gige-file-zip-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cam.zip");
+        let mut zip_bytes = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut zip_bytes);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            w.start_file("camera.xml", opts).unwrap();
+            use std::io::Write;
+            w.write_all(b"<RegisterDescription/>").unwrap();
+            w.finish().unwrap();
+        }
+        std::fs::write(&path, zip_bytes.into_inner()).unwrap();
+        let url = format!("file:{}", path.display());
+        let out = fetch_xml(&url, |_, _| Ok(()));
+        assert_eq!(out.as_deref(), Some(b"<RegisterDescription/>".as_slice()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -91,6 +91,22 @@ pub fn virtual_payload_chunk(scps: u32) -> usize {
         .unwrap_or(1500 - reg::GVSP_HEADERS_OVERHEAD as usize)
 }
 
+/// R-562st supported-size normalization: keep the host-requested packet size
+/// (clamped to the representable range and 4-byte aligned) and report the
+/// stored value back through SCPSx. The link MTU is deliberately NOT applied
+/// here: hosts such as NI-IMAQdx write their own PacketSize and never read
+/// SCPSx back, so silently shrinking the value makes them lay out every
+/// payload packet at `requested - 48` byte offsets while the wire carries the
+/// clamped size — every frame is scrambled (2026-12-31 NI MAX investigation).
+/// Keeping the requested size lets the IP layer fragment oversized datagrams
+/// transparently for hosts that read back SCPSx and for those that do not;
+/// real GigE cameras behave the same way.
+fn clamp_scps_size(requested: u32) -> u32 {
+    const MIN_PACKET_SIZE: u32 = reg::GVSP_HEADERS_OVERHEAD + 4;
+    const MAX_PACKET_SIZE: u32 = 65535;
+    requested.clamp(MIN_PACKET_SIZE, MAX_PACKET_SIZE) / 4 * 4
+}
+
 /// Front plug point: builds the encoding session for one channel open, with
 /// the shared register file attached. `FnMut` so the relay stays reusable
 /// across open/close cycles (the factory is stored, not consumed).
@@ -107,6 +123,10 @@ struct RelayInner {
     back: SharedBack,
     frames_relayed: Arc<AtomicU32>,
     factory: Mutex<SessionFactory>,
+    /// R-567s upstream gate: when true, regular GVSP frames are held back
+    /// until `acq_running` (driven by the XML AcquisitionStart/Stop writes).
+    acq_gate: Arc<AtomicBool>,
+    acq_running: Arc<AtomicBool>,
 }
 
 /// Live driver threads of one open channel.
@@ -182,6 +202,8 @@ impl Relay {
                 back,
                 frames_relayed: Arc::new(AtomicU32::new(0)),
                 factory: Mutex::new(factory),
+                acq_gate: Arc::new(AtomicBool::new(false)),
+                acq_running: Arc::new(AtomicBool::new(true)),
             }),
             stream_enabled,
         }
@@ -192,6 +214,17 @@ impl Relay {
     /// [`reg::stream_channel_addr`]). All of them are served locally —
     /// nothing reaches the camera (§36.57–§36.63 semantics are re-implemented
     /// by the virtual channel).
+    pub fn set_acquisition_gating(&self, enabled: bool) {
+        self.inner.acq_gate.store(enabled, Ordering::Relaxed);
+        self.inner
+            .acq_running
+            .store(!enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_acquisition_running(&self, running: bool) {
+        self.inner.acq_running.store(running, Ordering::Relaxed);
+    }
+
     pub fn read_reg(&self, off: u32) -> Result<u32, u16> {
         let regs = self.inner.regs.lock().expect("vgige relay regs poisoned");
         let value = match off {
@@ -302,6 +335,9 @@ impl Relay {
         let was_open = run.is_some();
         drop(run); // RelayRun::drop stops and joins the threads.
         self.inner.transmitting.store(false, Ordering::Relaxed);
+        self.inner
+            .acq_running
+            .store(!self.inner.acq_gate.load(Ordering::Relaxed), Ordering::Relaxed);
         if was_open {
             self.with_regs_mut(|r| r.scp = 0);
             let result = self.inner.back.lock().map(|mut b| b.close_stream());
@@ -388,24 +424,15 @@ impl Relay {
         if self.inner.transmitting.load(Ordering::Relaxed) {
             return Err(GEV_STATUS_BUSY);
         }
-        // R-562st: unsupported sizes are rounded down to the nearest value
-        // the transmitter supports and the register reflects the rounded
-        // size (smaller than the minimum is rounded up). The virtual channel
-        // supports any 4-byte-aligned total between one GVSP header set plus
-        // a minimal payload and 65535 bytes.
-        const MIN_PACKET_SIZE: u32 =
-            reg::GVSP_HEADERS_OVERHEAD + 4;
-        const MAX_PACKET_SIZE: u32 = 65535;
+        // R-562st: normalize to the supported range/alignment and report
+        // the stored value back through SCPSx. The link MTU is intentionally
+        // not applied — see clamp_scps_size.
         let flags = value & !reg::SCPS_SIZE_MASK;
         let requested = reg::scps_packet_size(value);
-        let rounded = requested
-            .clamp(MIN_PACKET_SIZE, MAX_PACKET_SIZE)
-            .max(MIN_PACKET_SIZE)
-            / 4
-            * 4;
+        let stored = clamp_scps_size(requested);
         // Keep the self-clearing fire bit out of the stored value; the other
         // flag bits (do_not_fragment) are configuration and stay.
-        self.with_regs_mut(|r| r.scps = (flags & !reg::SCPS_FIRE_TEST_PACKET) | reg::scps_make(rounded));
+        self.with_regs_mut(|r| r.scps = (flags & !reg::SCPS_FIRE_TEST_PACKET) | reg::scps_make(stored));
         Ok(())
     }
 
@@ -450,10 +477,13 @@ impl Relay {
         let tx_stop = stop.clone();
         let transmitting = Arc::clone(&self.inner.transmitting);
         let tx_session = Arc::clone(&session);
+        let acq_gate = Arc::clone(&self.inner.acq_gate);
+        let acq_running = Arc::clone(&self.inner.acq_running);
+        acq_running.store(!acq_gate.load(Ordering::Relaxed), Ordering::Relaxed);
         transmitting.store(false, Ordering::Relaxed);
         let tx_handle = match std::thread::Builder::new()
             .name("vgige-relay-tx".into())
-            .spawn(move || driver_tx(tx_stop, tx_session, frame_rx, frames_relayed, transmitting))
+            .spawn(move || driver_tx(tx_stop, tx_session, frame_rx, frames_relayed, transmitting, acq_gate, acq_running))
         {
             Ok(handle) => handle,
             Err(_) => {
@@ -535,10 +565,17 @@ fn driver_tx(
     frame_rx: Receiver<CanonicalFrame>,
     frames_relayed: Arc<AtomicU32>,
     transmitting: Arc<AtomicBool>,
+    acq_gate: Arc<AtomicBool>,
+    acq_running: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Relaxed) {
         match frame_rx.recv_timeout(POLL) {
             Ok(frame) => {
+                if acq_gate.load(Ordering::Relaxed) && !acq_running.load(Ordering::Relaxed) {
+                    // R-567s: hold regular stream packets while the host is
+                    // still in the post-open test-packet negotiation window.
+                    continue;
+                }
                 // §36.58: from the first transmitted frame on, SCPSx is not
                 // writable. Set before send so a concurrent SCPSx write is
                 // ordered after (BUSY) rather than slipping into the gap.
@@ -570,6 +607,17 @@ mod tests {
         // The default virtual SCPS0 is a plain 1500 (no flag bits).
         assert_eq!(StreamRegs::default().scps, reg::scps_make(1500));
         assert_eq!(virtual_payload_chunk(StreamRegs::default().scps), 1452);
+    }
+
+    #[test]
+    fn scps_keeps_requested_size_for_hosts_that_do_not_read_back() {
+        // A host (e.g. NI-IMAQdx) that writes PacketSize=8000 and assumes a
+        // 7952-byte payload per packet must see 8000 actually emitted; the
+        // IP layer fragments oversized datagrams on MTU-1500 links.
+        assert_eq!(clamp_scps_size(8000), 8000);
+        assert_eq!(clamp_scps_size(2001), 2000);
+        assert_eq!(clamp_scps_size(65_535), 65_532);
+        assert_eq!(clamp_scps_size(10), reg::GVSP_HEADERS_OVERHEAD + 4);
     }
 
     #[test]

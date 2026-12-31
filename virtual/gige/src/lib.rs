@@ -119,11 +119,18 @@ impl GigEFront {
         }
         if let Some(packet) = build_test_packet(size) {
             if let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+                let target = SocketAddr::from((Ipv4Addr::from(scda), port));
                 set_dont_fragment(&socket);
-                let _ = socket.send_to(
-                    &packet,
-                    SocketAddr::from((Ipv4Addr::from(scda), port)),
-                );
+                // §11.7 asks for DF on the test packet, but a host may request
+                // a packet size above the path MTU (NI-IMAQdx defaults to
+                // PacketSize=8000 on a 1500-MTU link). A DF send would then
+                // fail with EMSGSIZE and the host reports 0xBFF69031. Fall
+                // back to a fragmentable send so the probe still arrives with
+                // the requested total length.
+                if socket.send_to(&packet, target).is_err() {
+                    clear_dont_fragment(&socket);
+                    let _ = socket.send_to(&packet, target);
+                }
             }
         }
         *pending = None;
@@ -275,6 +282,43 @@ fn set_dont_fragment(socket: &UdpSocket) {
 
 #[cfg(not(any(target_os = "linux", windows)))]
 fn set_dont_fragment(_socket: &UdpSocket) {}
+
+/// Undo [`set_dont_fragment`] so a datagram larger than the path MTU can be
+/// IP-fragmented instead of failing with EMSGSIZE.
+#[cfg(target_os = "linux")]
+fn clear_dont_fragment(socket: &UdpSocket) {
+    use std::os::fd::AsRawFd;
+    let value: libc::c_int = libc::IP_PMTUDISC_DONT;
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            &value as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn clear_dont_fragment(socket: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{setsockopt, SOCKET};
+    const IP_DONTFRAGMENT: i32 = 14;
+    let value: u32 = 0;
+    unsafe {
+        setsockopt(
+            socket.as_raw_socket() as SOCKET,
+            0, // IPPROTO_IP
+            IP_DONTFRAGMENT,
+            &value as *const u32 as *const u8,
+            std::mem::size_of::<u32>() as i32,
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn clear_dont_fragment(_socket: &UdpSocket) {}
 
 fn build_test_packet(total: u32) -> Option<Vec<u8>> {
     let total = total as usize;

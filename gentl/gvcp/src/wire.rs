@@ -64,8 +64,9 @@ pub const GEV_STATUS_PACKET_REMOVED_FROM_MEMORY: u16 = 0x8012;
 /// (CR-205st; the hold-off extension is not parsed — QoI, v1).
 pub const GEV_STATUS_TEMPORARILY_UNAVAILABLE: u16 = 0x8014;
 
-/// GVCP flag byte: extended IDs. PACKETRESEND_CMD must set this (CR-200c,
-/// Fig 16-13): the request payload then carries the 64-bit block_id.
+/// GVCP flag byte: extended IDs. With PACKETRESEND_CMD it selects the 20-byte
+/// EI payload carrying the 64-bit block_id (CR-200c); without it the legacy
+/// 12-byte payload (16-bit block_id, 24-bit packet ids) is used.
 /// Print bit 3 per the MSB-first convention (Q31) -> 0x10; Aravis
 /// ARV_GVCP_COMMAND_EXTENDED_ID_FLAG matches.
 pub const FLAG_EXTENDED_ID: u8 = 0x10;
@@ -407,29 +408,52 @@ pub fn encode_packet_resend_payload(channel: u16, block_id: u64, first: u32, las
 
 /// PACKETRESEND_CMD payload -> (stream_channel_id, block_id,
 /// first_packet_id, last_packet_id). Accepts both the extended form
-/// (FLAG_EXTENDED_ID set, 20-byte payload, 64-bit block_id) and the
-/// legacy form (12-byte payload + 16-bit block_id).
+/// (FLAG_EXTENDED_ID set, 20-byte payload, 64-bit block_id, 32-bit packet ids)
+/// and the legacy form (spec 1.2 §14.7.1 Figure 14-13: 12-byte payload,
+/// u16 block_id at [2..4], reserved byte + u24 first at [4..8], reserved byte
+/// + u24 last at [8..12]; reserved bytes are ignored on decode).
 pub fn decode_packet_resend_payload(flag: u8, p: &[u8]) -> Option<(u16, u64, u32, u32)> {
-    let (min_len, block_id) = if flag & FLAG_EXTENDED_ID != 0 {
+    if flag & FLAG_EXTENDED_ID != 0 {
         if p.len() < 20 {
             return None;
         }
-        (20, u64::from_be_bytes(p[12..20].try_into().ok()?))
+        Some((
+            u16::from_be_bytes([p[0], p[1]]),
+            u64::from_be_bytes(p[12..20].try_into().ok()?),
+            u32::from_be_bytes(p[4..8].try_into().ok()?),
+            u32::from_be_bytes(p[8..12].try_into().ok()?),
+        ))
     } else {
-        if p.len() < 14 {
+        if p.len() < 12 {
             return None;
         }
-        (14, u64::from(u16::from_be_bytes([p[12], p[13]])))
-    };
-    if p.len() < min_len {
-        return None;
+        Some((
+            u16::from_be_bytes([p[0], p[1]]),
+            u64::from(u16::from_be_bytes([p[2], p[3]])),
+            u32::from_be_bytes([0, p[5], p[6], p[7]]),
+            u32::from_be_bytes([0, p[9], p[10], p[11]]),
+        ))
     }
-    Some((
-        u16::from_be_bytes([p[0], p[1]]),
-        block_id,
-        u32::from_be_bytes(p[4..8].try_into().ok()?),
-        u32::from_be_bytes(p[8..12].try_into().ok()?),
-    ))
+}
+
+/// Legacy (non-EI) PACKETRESEND_CMD payload (12 bytes, spec 1.2 §14.7.1
+/// Figure 14-13): channel u16, block_id u16, reserved u8 + first u24 BE,
+/// reserved u8 + last u24 BE. `block_id` and packet ids are truncated to
+/// 16 and 24 bits respectively; reserved bytes are zero.
+pub fn encode_packet_resend_payload_legacy(
+    channel: u16,
+    block_id: u16,
+    first: u32,
+    last: u32,
+) -> [u8; 12] {
+    let first = first & 0x00FF_FFFF;
+    let last = last & 0x00FF_FFFF;
+    let mut p = [0u8; 12];
+    p[0..2].copy_from_slice(&channel.to_be_bytes());
+    p[2..4].copy_from_slice(&block_id.to_be_bytes());
+    p[5..8].copy_from_slice(&first.to_be_bytes()[1..4]);
+    p[9..12].copy_from_slice(&last.to_be_bytes()[1..4]);
+    p
 }
 
 /// READMEM_ACK payload -> (address, data).
@@ -628,6 +652,50 @@ mod tests {
         assert_eq!(decode_force_ip_payload(&p), Some(req));
         // Truncated payloads are rejected.
         assert_eq!(decode_force_ip_payload(&p[..55]), None);
+    }
+
+    #[test]
+    fn packet_resend_legacy_12b_roundtrip() {
+        let p = encode_packet_resend_payload_legacy(3, 0x1234, 0x00AB_CDEF, 0x0012_3456);
+        assert_eq!(p.len(), 12);
+        assert_eq!(p[4], 0);
+        assert_eq!(p[8], 0);
+        assert_eq!(
+            decode_packet_resend_payload(0, &p),
+            Some((3, 0x1234, 0x00AB_CDEF, 0x0012_3456))
+        );
+    }
+
+    #[test]
+    fn packet_resend_legacy_ignores_reserved_and_truncates() {
+        let mut p = encode_packet_resend_payload_legacy(1, 65535, 1, 2);
+        p[4] = 0xFF;
+        p[8] = 0xAA;
+        assert_eq!(
+            decode_packet_resend_payload(0, &p),
+            Some((1, 65535, 1, 2))
+        );
+        assert!(decode_packet_resend_payload(0, &p[..11]).is_none());
+
+        // u16 block_id is the encoder input; `PacketResendSender` truncates
+        // wider block_ids to u16 before calling it.
+        let trunc = encode_packet_resend_payload_legacy(0xFFFF, 0x1_0002u32 as u16, 0x01_234567, 0xAB_CDEF12);
+        assert_eq!(u16::from_be_bytes([trunc[2], trunc[3]]), 2);
+        assert_eq!(
+            decode_packet_resend_payload(0, &trunc),
+            Some((0xFFFF, 2, 0x0023_4567, 0x00CD_EF12))
+        );
+    }
+
+    #[test]
+    fn packet_resend_ei_20b_roundtrip() {
+        let p = encode_packet_resend_payload(2, 0x1234_5678_9ABC_DEF0, 0x0102_0304, 0xFFEEDDCC);
+        assert_eq!(p.len(), 20);
+        assert_eq!(
+            decode_packet_resend_payload(FLAG_EXTENDED_ID, &p),
+            Some((2, 0x1234_5678_9ABC_DEF0, 0x0102_0304, 0xFFEEDDCC))
+        );
+        assert!(decode_packet_resend_payload(FLAG_EXTENDED_ID, &p[..19]).is_none());
     }
 
     #[test]

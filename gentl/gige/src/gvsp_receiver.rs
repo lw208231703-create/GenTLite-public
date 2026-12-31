@@ -9,19 +9,20 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::net::UdpSocket;
+use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gentl_core::ds::{DsCore, FrameError, FrameMeta, FrameSink, FrameTarget};
+use gentl_core::diag::LogLevel;
 use gentl_gvcp::gvsp::*;
 use gentl_gvcp::wire::{
     GEV_STATUS_NOT_YET_AVAILABLE, GEV_STATUS_PACKET_AND_PREV_REMOVED_FROM_MEMORY,
     GEV_STATUS_PACKET_REMOVED_FROM_MEMORY, GEV_STATUS_PACKET_UNAVAILABLE,
     GEV_STATUS_TEMPORARILY_UNAVAILABLE,
 };
-use gentl_gvcp::GvcpClient;
+use gentl_gvcp::PacketResendSender;
 
 /// Receive buffer size; covers the largest possible UDP datagram.
 const RECV_BUF_LEN: usize = 65536;
@@ -76,12 +77,11 @@ impl ResendConfig {
 }
 
 /// §16.7 resend machinery handed to a receive thread: the fire-and-forget
-/// request path — the shared control channel plus this channel's index —
-/// and the timing configuration. `None` in `receiver_loop` means resend is
-/// disabled (device capability or operator env) and the historical
-/// drop-on-gap behavior applies.
+/// sender on its own UDP socket (no control-channel mutex) plus this
+/// channel's index and timing configuration. `None` in `receiver_loop`
+/// means resend is disabled and gapped blocks are dropped.
 pub struct ResendHandle {
-    pub client: Arc<Mutex<GvcpClient>>,
+    pub sender: PacketResendSender,
     pub channel: u16,
     pub config: ResendConfig,
 }
@@ -109,6 +109,11 @@ pub struct ReceiverStats {
     pub prev_block_dropped_marks: u64,
     /// Payload/trailer packets outside any known block.
     pub orphan_packets: u64,
+    /// Payloads, trailers or resend error replies carrying another block's
+    /// id while a block is open (ignored without touching the open block).
+    pub foreign_block_packets: u64,
+    /// Socket datagrams discarded because their source IP is not the camera.
+    pub ignored_datagrams: u64,
     /// Trailers that completed a block (delivered or dropped).
     pub frames_completed: u64,
     /// Completed blocks handed to the acquisition engine.
@@ -140,6 +145,8 @@ impl ReceiverStats {
         self.duplicate_packets += other.duplicate_packets;
         self.prev_block_dropped_marks += other.prev_block_dropped_marks;
         self.orphan_packets += other.orphan_packets;
+        self.foreign_block_packets += other.foreign_block_packets;
+        self.ignored_datagrams += other.ignored_datagrams;
         self.frames_completed += other.frames_completed;
         self.frames_delivered += other.frames_delivered;
         self.frames_dropped_incomplete += other.frames_dropped_incomplete;
@@ -241,6 +248,9 @@ pub struct GvspReassembler {
     block: Option<Block>,
     stats: ReceiverStats,
     resend: ResendConfig,
+    /// Packet header form (EI) to use for PACKETRESEND_CMD: updated from
+    /// every valid leader (§24.2); initialized from the device spec version.
+    extended_ids: bool,
 }
 
 impl GvspReassembler {
@@ -249,15 +259,28 @@ impl GvspReassembler {
     }
 
     pub fn with_resend(resend: ResendConfig) -> Self {
+        Self::with_resend_mode(resend, true)
+    }
+
+    pub fn with_resend_mode(resend: ResendConfig, extended_ids: bool) -> Self {
         Self {
             block: None,
             stats: ReceiverStats::default(),
             resend,
+            extended_ids,
         }
     }
 
     pub fn stats(&self) -> &ReceiverStats {
         &self.stats
+    }
+
+    pub fn extended_ids(&self) -> bool {
+        self.extended_ids
+    }
+
+    pub fn note_ignored_datagram(&mut self) {
+        self.stats.ignored_datagrams += 1;
     }
 
     /// A buffer is reserved for the current block.
@@ -370,8 +393,14 @@ impl GvspReassembler {
             self.stats.frames_dropped_unsupported += 1;
             return;
         };
+        self.extended_ids = hdr.extended_id;
+        // Extended-chunk blocks carry image + chunk data; their total valid
+        // payload is only known at the trailer (see deliver). Keep the XML
+        // PayloadSize hint until then instead of shrinking it to image-only.
         let expected = frame_meta(&leader).payload_bytes();
-        sink.set_expected_payload_size(expected.unwrap_or(0));
+        if !leader.is_extended_chunk() {
+            sink.set_expected_payload_size(expected.unwrap_or(0));
+        }
         // Pixel formats without a known bytes-per-pixel value are still
         // reassembled: payload placement is stride-based (format
         // independent) and completion is decided by the trailer. The
@@ -446,6 +475,27 @@ impl GvspReassembler {
         }
     }
 
+    /// §16.7.2 Table 16-2 NOT_YET_AVAILABLE / TEMPORARILY_UNAVAILABLE: push
+    /// the matching gap's next retry out by PACKET_RESEND_INTERVAL and keep
+    /// the block open (retention expiry in on_tick is still the bound).
+    fn defer_gap(&mut self, packet_id: u32) {
+        self.stats.resend_unavailable += 1;
+        let Some(block) = &mut self.block else {
+            return;
+        };
+        let containing = block
+            .gaps
+            .range(..=packet_id)
+            .next_back()
+            .filter(|(_, g)| packet_id <= g.end)
+            .map(|(&start, _)| start);
+        if let Some(start) = containing {
+            if let Some(gap) = block.gaps.get_mut(&start) {
+                gap.next_request = Instant::now() + PACKET_RESEND_INTERVAL;
+            }
+        }
+    }
+
     /// A resend-filled block became complete: run the trailer-time
     /// validation and deliver.
     fn complete(&mut self, sink: &DsCore) {
@@ -457,23 +507,33 @@ impl GvspReassembler {
     }
 
     fn on_payload(&mut self, sink: &DsCore, hdr: &GvspHeader, body: &[u8]) {
+        if self
+            .block
+            .as_ref()
+            .is_some_and(|block| block.block_id != hdr.block_id)
+        {
+            // A late or interleaved packet of another block must neither be
+            // written at its packet offset nor close/register current gaps.
+            self.stats.foreign_block_packets += 1;
+            return;
+        }
         if hdr.packet_id == 0 {
             self.stats.malformed += 1; // packet_id 0 is the leader
             return;
         }
         if body.is_empty() {
-            // §16.7.2 (CR-205st): a header-only error answer. SUCCESS or
-            // GEV_STATUS_PACKET_RESEND would mean a dataless payload —
-            // malformed; the Table 16-2 error statuses mark the packet
-            // unrecoverable.
+            // §16.7.2 (CR-205st): a header-only error answer. 0x8010 and
+            // 0x8014 are temporary: the packet may still be in camera memory
+            // later, so defer the gap retry instead of closing the gap.
             match hdr.status {
                 GEV_STATUS_PACKET_UNAVAILABLE
-                | GEV_STATUS_TEMPORARILY_UNAVAILABLE
-                | GEV_STATUS_NOT_YET_AVAILABLE
                 | GEV_STATUS_PACKET_AND_PREV_REMOVED_FROM_MEMORY
                 | GEV_STATUS_PACKET_REMOVED_FROM_MEMORY => {
                     let and_previous = hdr.status == GEV_STATUS_PACKET_AND_PREV_REMOVED_FROM_MEMORY;
                     self.on_unrecoverable(sink, hdr, and_previous);
+                }
+                GEV_STATUS_NOT_YET_AVAILABLE | GEV_STATUS_TEMPORARILY_UNAVAILABLE => {
+                    self.defer_gap(hdr.packet_id);
                 }
                 _ => self.stats.malformed += 1,
             }
@@ -601,6 +661,13 @@ impl GvspReassembler {
             }
             block.bytes_written += n;
             self.stats.payload_bytes += n as u64;
+            if let Some(t) = block.target.as_ref() {
+                sink.frame_progress(
+                    t.token,
+                    block.bytes_written,
+                    Some(progress_meta(block)),
+                );
+            }
             if in_gap {
                 fill_packet(block, hdr.packet_id)
             } else {
@@ -613,25 +680,21 @@ impl GvspReassembler {
     }
 
     fn on_trailer(&mut self, sink: &DsCore, hdr: &GvspHeader, body: &[u8]) {
-        let Some(block) = self.block.take() else {
+        let Some(current) = self.block.as_ref() else {
             self.stats.orphan_packets += 1;
             return;
         };
-        if block.block_id != hdr.block_id {
-            // S-7 (compliance/preflight-gige-u3v.md): a trailer carrying
-            // another block's id is a desync — the block must not be
-            // delivered against the wrong id.
-            self.stats.malformed += 1;
-            self.stats.frames_dropped_incomplete += 1;
-            if let Some(target) = block.target.as_ref() {
-                sink.abort_frame(target.token, false);
-            }
+        if current.block_id != hdr.block_id {
+            // A trailer of another block says nothing about the open block:
+            // ignore it and let block `block_id` finish on its own trailer or
+            // retention timeout.
+            self.stats.foreign_block_packets += 1;
             return;
         }
+        let mut block = self.block.take().expect("block checked");
         if block.target.is_none() {
             return; // dropping block: already counted at the leader
         }
-        let mut block = block;
         // The trailer's packet_id is the next id after the last payload
         // (R-264st sequence): any id between the highest payload seen and
         // it never arrived — register the tail gap. Without this, a lost
@@ -654,6 +717,9 @@ impl GvspReassembler {
             block.trailer = true;
             block.trailer_body = body.to_vec();
             block.resend_touched = true;
+            if let Some(t) = block.target.as_ref() {
+                sink.frame_progress(t.token, block.bytes_written, Some(progress_meta(&block)));
+            }
             self.block = Some(block);
             return;
         }
@@ -668,6 +734,21 @@ impl GvspReassembler {
         let Some(token) = block.target.as_ref().map(|t| t.token) else {
             return;
         };
+        if !block.gaps.is_empty() {
+            // Never deliver a gapped block as complete — with resend off (or
+            // an unknown PFNC whose size cannot be checked) missing packets
+            // would otherwise look like a valid short/complete frame.
+            self.stats.frames_dropped_incomplete += 1;
+            gentl_core::diag_log!(
+                LogLevel::Debug,
+                "gige-stream",
+                "block {} dropped incomplete with {} open gaps",
+                block.block_id,
+                block.gaps.len()
+            );
+            sink.abort_frame(token, false);
+            return;
+        }
         // Trailer sanity: the delivered row count must match the leader,
         // and the accumulated payload must reach the expected size (catches
         // blocks whose tail packets never arrived). Unknown formats cannot
@@ -686,12 +767,9 @@ impl GvspReassembler {
                     // Variable frame size also applies to extended-chunk
                     // blocks: size_y may be below the leader height.
                     let rows = size_y.min(block.leader.size_y);
-                    let image_bytes = gentl_core::pixfmt::payload_size(
-                        block.leader.pixel_format,
-                        block.leader.size_x,
-                        rows,
-                    )
-                    .unwrap_or_else(|| frame_meta(&block.leader).payload_bytes().unwrap_or(0));
+                    let mut image_meta = frame_meta(&block.leader);
+                    image_meta.delivered_height = Some(rows);
+                    let image_bytes = image_meta.delivered_payload_bytes().unwrap_or(0);
                     let chunk_start = align4(image_bytes) + 8;
                     let total_valid = chunk_start + usize::try_from(chunk_len).unwrap_or(0);
                     if chunk_len > 0 && block.bytes_written >= total_valid {
@@ -778,6 +856,9 @@ impl GvspReassembler {
         meta.payload_bytes = Some(valid_bytes.min(block.bytes_written));
         meta.delivered_height = delivered_height;
         meta.chunk = chunk;
+        if block.leader.is_extended_chunk() {
+            sink.set_expected_payload_size(meta.payload_bytes.unwrap_or(0));
+        }
         if sink.on_frame(token, block.block_id, meta, &[]).is_some() {
             self.stats.frames_delivered += 1;
             if block.resend_touched {
@@ -786,6 +867,23 @@ impl GvspReassembler {
         }
         self.stats.frames_completed += 1;
     }
+}
+
+/// Frame metadata for `frame_progress`, carrying the trailer's actual row
+/// count once a variable-height trailer has arrived for this block.
+fn progress_meta(block: &Block) -> FrameMeta {
+    let mut meta = frame_meta(&block.leader);
+    if block.trailer {
+        let trailer_rows = decode_image_extended_trailer_body(&block.trailer_body)
+            .map(|(rows, _, _)| rows)
+            .or_else(|| decode_image_trailer_body(&block.trailer_body));
+        if let Some(rows) = trailer_rows {
+            if rows > 0 && rows < block.leader.size_y {
+                meta.delivered_height = Some(rows);
+            }
+        }
+    }
+    meta
 }
 
 /// Round a byte count up to the 4-byte chunk-tag alignment (§24.4: chunk
@@ -847,19 +945,83 @@ fn fill_packet(block: &mut Block, id: u32) -> bool {
     block.trailer && block.gaps.is_empty() && block.target.is_some() && !block.overflow
 }
 
-/// Receive thread: `recv_from` loop into the reassembler until stopped.
+fn parse_watchdog_ms(raw: Option<&str>) -> Duration {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::ZERO)
+}
+
+fn stream_watchdog() -> Duration {
+    parse_watchdog_ms(std::env::var("GENTLITE_GEV_STREAM_WATCHDOG_MS").ok().as_deref())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn from_expected_source(src: &std::net::SocketAddr, expected_src: Option<Ipv4Addr>) -> bool {
+    match expected_src {
+        Some(ip) => src.ip() == std::net::IpAddr::V4(ip),
+        None => true,
+    }
+}
+
+fn run_resend_tick(reasm: &mut GvspReassembler, sink: &DsCore, resend: &Option<ResendHandle>) {
+    // on_tick only acts while a block has open (non-overflow) gaps.
+    if !reasm.wants_fast_poll() {
+        return;
+    }
+    if let Some(h) = resend {
+        let extended_ids = reasm.extended_ids();
+        reasm.on_tick(sink, Instant::now(), &mut |block_id, first, last| {
+            gentl_core::diag_log!(
+                LogLevel::Debug,
+                "gige-stream",
+                "packetresend ch={} block={} first={} last={} ei={}",
+                h.channel,
+                block_id,
+                first,
+                last,
+                extended_ids
+            );
+            h.sender
+                .send(h.channel, block_id, first, last, extended_ids);
+        });
+    }
+}
+
+fn check_stop(
+    reasm: &mut GvspReassembler,
+    sink: &DsCore,
+    stop: &AtomicBool,
+    kill: &AtomicBool,
+    stop_since: &mut Option<Instant>,
+) -> bool {
+    if stop.load(Ordering::Relaxed) {
+        let since = *stop_since.get_or_insert_with(Instant::now);
+        if !reasm.has_in_flight() || kill.load(Ordering::Relaxed) || since.elapsed() > STOP_GRACE {
+            reasm.abandon_block(sink, true);
+            return true;
+        }
+    }
+    false
+}
+
+fn watchdog_expired(last_rx: Instant, watchdog: Duration) -> bool {
+    !watchdog.is_zero() && last_rx.elapsed() >= watchdog
+}
+
+fn poll_wait_duration(fast: bool, last_rx: Instant, watchdog: Duration) -> Duration {
+    let base = if fast { RESEND_POLL } else { SOCKET_TIMEOUT };
+    if watchdog.is_zero() {
+        return base;
+    }
+    let remain = watchdog.saturating_sub(last_rx.elapsed());
+    base.min(remain).max(Duration::from_millis(1))
+}
+
+/// Receive thread: batched `recvmmsg` on Linux and `recv_from` elsewhere.
 /// A graceful stop lets the in-flight block finish (its trailer still
 /// arrives); a kill aborts it incomplete; both fall back to abandoning the
-/// block after [`STOP_GRACE`]. Header form and payload stride are handled
-/// by the reassembler (per-datagram EI discrimination and first-packet
-/// stride inference — see [`GvspReassembler`]).
-///
-/// `resend` carries the §16.7 machinery when enabled: the reassembler
-/// asks for missing ranges via `emit`, and the request goes out on the
-/// shared control channel. §16.7 allows the request "asynchronously, even
-/// while the acknowledgment of a previous command is awaited" — here the
-/// control channel is mutex-serialized, so the receiver can briefly
-/// interleave with control operations (QoI).
+/// block after [`STOP_GRACE`].
+#[allow(clippy::too_many_arguments)]
 pub fn receiver_loop(
     socket: UdpSocket,
     sink: Arc<DsCore>,
@@ -868,55 +1030,224 @@ pub fn receiver_loop(
     stats_out: Arc<Mutex<ReceiverStats>>,
     stream: Arc<crate::stream::GevDataStream>,
     resend: Option<ResendHandle>,
+    expected_src: Option<Ipv4Addr>,
+    initial_extended_ids: bool,
 ) {
-    let _ = socket.set_read_timeout(Some(SOCKET_TIMEOUT));
-    let mut reasm = match &resend {
-        Some(h) => GvspReassembler::with_resend(h.config),
-        None => GvspReassembler::new(),
-    };
-    let mut buf = vec![0u8; RECV_BUF_LEN];
+    let resend_cfg = resend
+        .as_ref()
+        .map(|h| h.config)
+        .unwrap_or_else(ResendConfig::disabled);
+    let mut reasm = GvspReassembler::with_resend_mode(resend_cfg, initial_extended_ids);
+    let watchdog = stream_watchdog();
+    let mut last_rx = Instant::now();
     let mut stop_since: Option<Instant> = None;
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            let since = *stop_since.get_or_insert_with(Instant::now);
-            let finishing = reasm.has_in_flight();
-            if !finishing || kill.load(Ordering::Relaxed) || since.elapsed() > STOP_GRACE {
-                reasm.abandon_block(&sink, true);
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let _ = socket.set_nonblocking(true);
+        const BATCH: usize = 16;
+        let fd = socket.as_raw_fd();
+        let mut slab: Vec<Box<[u8]>> = (0..BATCH).map(|_| vec![0u8; RECV_BUF_LEN].into()).collect();
+        let mut addrs: Vec<libc::sockaddr_storage> =
+            (0..BATCH).map(|_| unsafe { std::mem::zeroed() }).collect();
+        let mut iovecs: Vec<libc::iovec> = slab
+            .iter_mut()
+            .map(|b| libc::iovec {
+                iov_base: b.as_mut_ptr().cast(),
+                iov_len: RECV_BUF_LEN,
+            })
+            .collect();
+        let mut msgs: Vec<libc::mmsghdr> = (0..BATCH)
+            .map(|i| libc::mmsghdr {
+                msg_hdr: libc::msghdr {
+                    msg_name: (&mut addrs[i] as *mut libc::sockaddr_storage).cast(),
+                    msg_namelen: std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t,
+                    msg_iov: &mut iovecs[i] as *mut libc::iovec,
+                    msg_iovlen: 1,
+                    msg_control: std::ptr::null_mut(),
+                    msg_controllen: 0,
+                    msg_flags: 0,
+                },
+                msg_len: 0,
+            })
+            .collect();
+
+        loop {
+            if check_stop(&mut reasm, &sink, &stop, &kill, &mut stop_since) {
                 break;
             }
-        }
-        // §16.7.3: poll at 1 ms while a resend window is open so requests
-        // and completions are not delayed by the normal socket timeout.
-        let _ = socket.set_read_timeout(Some(if reasm.wants_fast_poll() {
-            RESEND_POLL
-        } else {
-            SOCKET_TIMEOUT
-        }));
-        match socket.recv_from(&mut buf) {
-            Ok((n, _src)) => reasm.on_datagram(&sink, &buf[..n]),
-            Err(e)
-                if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock => {
+            run_resend_tick(&mut reasm, &sink, &resend);
+
+            let timeout_ms: i32 = poll_wait_duration(
+                reasm.wants_fast_poll(),
+                last_rx,
+                watchdog,
+            )
+            .as_millis()
+            .min(i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let polled = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if polled < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                diag_log_warn("poll failed", &err);
+                reasm.abandon_block(&sink, true);
+                stream.on_receiver_fatal();
+                break;
             }
-            Err(_) => {
-                // Transport-level failure: the socket is unusable. Abandon
-                // the in-flight frame and make the engine state reflect the
-                // death so consumers do not block forever.
+
+            if polled > 0 && pfd.revents & (libc::POLLIN | libc::POLLERR) != 0 {
+                loop {
+                    for m in &mut msgs {
+                        m.msg_len = 0;
+                        m.msg_hdr.msg_flags = 0;
+                        m.msg_hdr.msg_namelen =
+                            std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                    }
+                    let n = unsafe {
+                        libc::recvmmsg(
+                            fd,
+                            msgs.as_mut_ptr(),
+                            BATCH as u32,
+                            libc::MSG_DONTWAIT,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if n <= 0 {
+                        if n < 0 {
+                            let err = io::Error::last_os_error();
+                            let code = err.raw_os_error().unwrap_or(0);
+                            if code != libc::EAGAIN && code != libc::EWOULDBLOCK && code != libc::EINTR
+                            {
+                                diag_log_warn("recvmmsg failed", &err);
+                                reasm.abandon_block(&sink, true);
+                                stream.on_receiver_fatal();
+                                *stats_out.lock().unwrap() = reasm.stats().clone();
+                                return;
+                            }
+                        }
+                        break;
+                    }
+                    for i in 0..n as usize {
+                        let src = peer_addr(&msgs[i].msg_hdr);
+                        let accepted = match (expected_src, src) {
+                            (Some(ip), Some(got)) => got == ip,
+                            (Some(_), None) => false,
+                            (None, _) => true,
+                        };
+                        if !accepted {
+                            reasm.note_ignored_datagram();
+                            continue;
+                        }
+                        // Fire due resends before an incoming datagram (e.g.
+                        // the next leader) can retire the gapped block.
+                        run_resend_tick(&mut reasm, &sink, &resend);
+                        let len = (msgs[i].msg_len as usize).min(RECV_BUF_LEN);
+                        reasm.on_datagram(&sink, &slab[i][..len]);
+                    }
+                    last_rx = Instant::now();
+                    run_resend_tick(&mut reasm, &sink, &resend);
+                    if check_stop(&mut reasm, &sink, &stop, &kill, &mut stop_since) {
+                        *stats_out.lock().unwrap() = reasm.stats().clone();
+                        return;
+                    }
+                }
+            }
+
+            if watchdog_expired(last_rx, watchdog) {
+                gentl_core::diag_log!(
+                    LogLevel::Warn,
+                    "gige-stream",
+                    "GVSP watchdog expired after {:?} without packets from camera",
+                    watchdog
+                );
                 reasm.abandon_block(&sink, true);
                 stream.on_receiver_fatal();
                 break;
             }
         }
-        if let Some(h) = &resend {
-            let client = h.client.clone();
-            let channel = h.channel;
-            reasm.on_tick(&sink, Instant::now(), &mut |block_id, first, last| {
-                if let Ok(c) = client.lock() {
-                    c.packet_resend(channel, block_id, first, last);
-                }
-            });
-        }
+        *stats_out.lock().unwrap() = reasm.stats().clone();
     }
-    *stats_out.lock().unwrap() = reasm.stats().clone();
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket.set_read_timeout(Some(SOCKET_TIMEOUT));
+        let mut buf = vec![0u8; RECV_BUF_LEN];
+        loop {
+            if check_stop(&mut reasm, &sink, &stop, &kill, &mut stop_since) {
+                break;
+            }
+            run_resend_tick(&mut reasm, &sink, &resend);
+            let _ = socket.set_read_timeout(Some(poll_wait_duration(
+                reasm.wants_fast_poll(),
+                last_rx,
+                watchdog,
+            )));
+            match socket.recv_from(&mut buf) {
+                Ok((n, src)) => {
+                    if from_expected_source(&src, expected_src) {
+                        // Emit due resends before processing a datagram that
+                        // might abandon the open block (next leader).
+                        run_resend_tick(&mut reasm, &sink, &resend);
+                        reasm.on_datagram(&sink, &buf[..n]);
+                        last_rx = Instant::now();
+                    } else {
+                        reasm.note_ignored_datagram();
+                    }
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::WouldBlock =>
+                {}
+                Err(e) => {
+                    diag_log_warn("GVSP socket receive failed", &e);
+                    reasm.abandon_block(&sink, true);
+                    stream.on_receiver_fatal();
+                    break;
+                }
+            }
+            run_resend_tick(&mut reasm, &sink, &resend);
+            if watchdog_expired(last_rx, watchdog) {
+                gentl_core::diag_log!(
+                    LogLevel::Warn,
+                    "gige-stream",
+                    "GVSP watchdog expired after {:?} without packets from camera",
+                    watchdog
+                );
+                reasm.abandon_block(&sink, true);
+                stream.on_receiver_fatal();
+                break;
+            }
+        }
+        *stats_out.lock().unwrap() = reasm.stats().clone();
+    }
+}
+
+fn diag_log_warn(op: &str, err: &io::Error) {
+    gentl_core::diag_log!(LogLevel::Warn, "gige-stream", "{}: {}", op, err);
+}
+
+#[cfg(target_os = "linux")]
+fn peer_addr(hdr: &libc::msghdr) -> Option<Ipv4Addr> {
+    if hdr.msg_namelen < std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+        || hdr.msg_name.is_null()
+    {
+        return None;
+    }
+    unsafe {
+        let sa = hdr.msg_name as *const libc::sockaddr_in;
+        if (*sa).sin_family as i32 != libc::AF_INET {
+            return None;
+        }
+        Some(Ipv4Addr::from(u32::from_be((*sa).sin_addr.s_addr)))
+    }
 }
 
 #[cfg(test)]
@@ -994,14 +1325,14 @@ mod tests {
         v
     }
 
-    fn trailer_dgram_height(block_id: u64, size_y: u32) -> Vec<u8> {
+    fn trailer_dgram_height(block_id: u64, size_y: u32, next_packet_id: u32) -> Vec<u8> {
         let hdr = GvspHeader {
             status: 0,
             flag: 0,
             extended_id: true,
             packet_format: PACKET_FORMAT_DATA_TRAILER,
             block_id,
-            packet_id: 4,
+            packet_id: next_packet_id,
         };
         let mut h = [0u8; GVSP_HEADER_LEN];
         hdr.encode(&mut h);
@@ -1492,32 +1823,208 @@ mod tests {
         .unwrap();
     }
 
-    /// S-7 (compliance/preflight-gige-u3v.md): a trailer carrying another
-    /// block's id must drop the block, not deliver it against the wrong
-    /// id.
+    /// A trailer or payload carrying another block's id is ignored: the
+    /// open block is neither aborted nor gap-modified and still completes
+    /// on its own matching trailer. Without a matching trailer the open
+    /// block still expires on its retention deadline (covered by
+    /// `resend_retention_expiry_drops_block`).
     #[test]
-    fn trailer_block_id_mismatch_drops_block() {
+    fn foreign_payload_and_trailer_leave_current_block_open() {
         let (core, _) = started_sink();
-        let mut r = GvspReassembler::new();
-        for d in frame(1, 0) {
-            r.on_datagram(&core, &d);
-        }
-        // A complete block was delivered; re-run a block and mismatch its
-        // trailer.
-        core.flush(AcqQueueOp::AllDiscard).unwrap();
-        core.queue_buffer(core.buffer_id_at(0).unwrap()).unwrap();
         let mut r = GvspReassembler::new();
         let payload: Vec<u8> = (0..PAYLOAD).map(|i| i as u8).collect();
         r.on_datagram(&core, &leader_dgram(7, 1));
         r.on_datagram(&core, &payload_dgram(7, 1, &payload[..CHUNK]));
+        // Foreign payload (would otherwise register a tail/gap for id 2 of
+        // block 7) and foreign trailer arrive early.
+        r.on_datagram(&core, &payload_dgram(99, 2, &payload[CHUNK..2 * CHUNK]));
+        r.on_datagram(&core, &trailer_dgram(99));
+        assert_eq!(r.stats().foreign_block_packets, 2);
+        assert_eq!(r.stats().frames_dropped_incomplete, 0);
+        assert!(r.has_in_flight());
+
         r.on_datagram(&core, &payload_dgram(7, 2, &payload[CHUNK..2 * CHUNK]));
         r.on_datagram(&core, &payload_dgram(7, 3, &payload[2 * CHUNK..]));
-        r.on_datagram(&core, &trailer_dgram(99));
-        let s = r.stats();
-        assert_eq!(s.frames_delivered, 0);
-        assert_eq!(s.malformed, 1);
-        assert_eq!(s.frames_dropped_incomplete, 1);
-        assert_eq!(core.queued_count(), 1, "buffer back in the input pool");
+        r.on_datagram(&core, &trailer_dgram(7));
+        assert_eq!(r.stats().frames_delivered, 1);
+        assert_eq!(r.stats().frames_dropped_incomplete, 0);
+        assert_eq!(r.stats().malformed, 0);
+        assert_eq!(core.queued_count(), 0);
+    }
+
+    /// Table 16-2 0x8014 / 0x8010 are temporary: the gap stays open and is
+    /// re-requested after PACKET_RESEND_INTERVAL rather than closed.
+    #[test]
+    fn temporarily_unavailable_defers_gap_and_retries() {
+        for status in [GEV_STATUS_TEMPORARILY_UNAVAILABLE, GEV_STATUS_NOT_YET_AVAILABLE] {
+            let (core, buf_id) = started_sink();
+            let mut r = GvspReassembler::with_resend(ResendConfig {
+                enabled: true,
+                frame_retention: FRAME_RETENTION,
+            });
+            let payload: Vec<u8> = (0..PAYLOAD).map(|i| i as u8).collect();
+            r.on_datagram(&core, &leader_dgram(1, 1));
+            r.on_datagram(&core, &payload_dgram(1, 1, &payload[..CHUNK]));
+            r.on_datagram(&core, &payload_dgram(1, 3, &payload[2 * CHUNK..]));
+            r.on_datagram(&core, &trailer_dgram(1));
+
+            let mut emitted = Vec::new();
+            r.on_tick(&core, Instant::now() + Duration::from_millis(5), &mut |b, f, l| {
+                emitted.push((b, f, l))
+            });
+            assert_eq!(emitted, vec![(1, 2, 2)]);
+
+            let mut err = payload_dgram(1, 2, &[]);
+            err[0..2].copy_from_slice(&status.to_be_bytes());
+            r.on_datagram(&core, &err);
+            assert!(r.wants_fast_poll(), "0x{status:04x} must not close the gap");
+            assert_eq!(r.stats().frames_dropped_incomplete, 0);
+
+            let now = Instant::now();
+            let mut early = Vec::new();
+            r.on_tick(&core, now, &mut |b, f, l| early.push((b, f, l)));
+            assert!(early.is_empty(), "retry deferred by packet_resend_interval");
+
+            let mut retried = Vec::new();
+            r.on_tick(
+                &core,
+                now + PACKET_RESEND_INTERVAL + Duration::from_millis(2),
+                &mut |b, f, l| retried.push((b, f, l)),
+            );
+            assert_eq!(retried, vec![(1, 2, 2)], "gap re-requested on retry");
+            r.on_datagram(
+                &core,
+                &resend_payload_dgram(1, 2, &payload[CHUNK..2 * CHUNK]),
+            );
+            assert_eq!(r.stats().frames_delivered, 1);
+            assert_eq!(r.stats().resend_recovered, 1);
+            core.with_buffer(buf_id, |b| {
+                assert_eq!(b.filled_size, PAYLOAD);
+                assert!(!b.incomplete);
+            })
+            .unwrap();
+        }
+    }
+
+    /// Permanent 0x8014 answers that never deliver data still give up at
+    /// frame retention and drop incomplete — never fake a complete frame.
+    #[test]
+    fn persistent_temporarily_unavailable_expires_at_retention() {
+        let (core, _) = started_sink();
+        let mut r = GvspReassembler::with_resend(ResendConfig {
+            enabled: true,
+            frame_retention: Duration::from_millis(80),
+        });
+        let payload: Vec<u8> = (0..PAYLOAD).map(|i| i as u8).collect();
+        r.on_datagram(&core, &leader_dgram(1, 1));
+        r.on_datagram(&core, &payload_dgram(1, 1, &payload[..CHUNK]));
+        r.on_datagram(&core, &payload_dgram(1, 3, &payload[2 * CHUNK..]));
+        r.on_datagram(&core, &trailer_dgram(1));
+        for _ in 0..5 {
+            let mut err = payload_dgram(1, 2, &[]);
+            err[0..2].copy_from_slice(&GEV_STATUS_TEMPORARILY_UNAVAILABLE.to_be_bytes());
+            r.on_datagram(&core, &err);
+        }
+        r.on_tick(
+            &core,
+            Instant::now() + Duration::from_millis(200),
+            &mut |_, _, _| {},
+        );
+        assert_eq!(r.stats().frames_dropped_incomplete, 1);
+        assert_eq!(r.stats().frames_delivered, 0);
+        assert_eq!(core.queued_count(), 1);
+    }
+
+    #[test]
+    fn resend_disabled_never_delivers_gapped_unknown_pixel_format() {
+        let (core, _) = started_sink();
+        let mut r = GvspReassembler::new();
+        let mut lead = leader_dgram(1, 1);
+        lead[GVSP_HEADER_LEN + 12..GVSP_HEADER_LEN + 16]
+            .copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+        r.on_datagram(&core, &lead);
+        r.on_datagram(&core, &payload_dgram(1, 1, &[0u8; CHUNK]));
+        r.on_datagram(&core, &payload_dgram(1, 3, &[0u8; CHUNK]));
+        r.on_datagram(&core, &trailer_dgram(1));
+        assert_eq!(r.stats().frames_delivered, 0);
+        assert_eq!(r.stats().frames_dropped_incomplete, 1);
+        assert_eq!(core.queued_count(), 1);
+    }
+
+    #[test]
+    fn frame_progress_records_partial_bytes_for_incomplete_output() {
+        let (core, buf_id) = started_sink();
+        let mut r = GvspReassembler::new();
+        r.on_datagram(&core, &leader_dgram(1, 1));
+        r.on_datagram(&core, &payload_dgram(1, 1, &[0x5Au8; CHUNK]));
+        r.abandon_block(&core, true);
+        core.with_buffer(buf_id, |b| {
+            assert!(b.incomplete);
+            assert_eq!(b.filled_size, CHUNK);
+            assert!(b.meta.is_some());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn extended_chunk_updates_expected_payload_size_at_delivery() {
+        let (core, buf_id) = started_sink();
+        core.set_expected_payload_size(999);
+        let mut r = GvspReassembler::new();
+        let mut lead = leader_dgram(1, 1);
+        lead[GVSP_HEADER_LEN + 2..GVSP_HEADER_LEN + 4]
+            .copy_from_slice(&(PAYLOAD_TYPE_IMAGE | PAYLOAD_TYPE_EXTENDED_CHUNK_BIT).to_be_bytes());
+        r.on_datagram(&core, &lead);
+        assert_eq!(
+            core.expected_payload_size(),
+            999,
+            "leader must not shrink PayloadSize to image-only"
+        );
+        // W*H = 24 image bytes + 8-byte image tag + 12-byte chunk block = 44.
+        let expected_valid = 24 + 8 + 12;
+        let body = [0u8; 44];
+        for (i, chunk) in body.chunks(11).enumerate() {
+            r.on_datagram(&core, &payload_dgram(1, (i + 1) as u32, chunk));
+        }
+        let hdr = GvspHeader {
+            status: 0,
+            flag: 0,
+            extended_id: true,
+            packet_format: PACKET_FORMAT_DATA_TRAILER,
+            block_id: 1,
+            packet_id: 5,
+        };
+        let mut h = [0u8; GVSP_HEADER_LEN];
+        hdr.encode(&mut h);
+        let mut trailer = h.to_vec();
+        trailer.extend_from_slice(&encode_image_extended_trailer_body(H, 12, 0x77));
+        r.on_datagram(&core, &trailer);
+        assert_eq!(r.stats().frames_delivered, 1, "stats: {:?}", r.stats());
+        assert_eq!(core.expected_payload_size(), expected_valid);
+        assert_eq!(
+            core.expected_payload_size(),
+            core.with_buffer(buf_id, |b| b.filled_size).unwrap()
+        );
+    }
+
+    #[test]
+    fn resend_extended_id_flag_follows_leaders() {
+        let (core, _) = started_sink();
+        let mut r = GvspReassembler::with_resend_mode(ResendConfig::disabled(), true);
+        assert!(r.extended_ids());
+        r.on_datagram(&core, &legacy_frame(1, 1)[0]);
+        assert!(!r.extended_ids(), "1.2 leader switches resend to legacy");
+        r.abandon_block(&core, false);
+        r.on_datagram(&core, &leader_dgram(2, 2));
+        assert!(r.extended_ids(), "3.0 leader switches resend back to EI");
+    }
+
+    #[test]
+    fn watchdog_env_parsing_defaults_to_off() {
+        assert_eq!(parse_watchdog_ms(None), Duration::ZERO);
+        assert_eq!(parse_watchdog_ms(Some("0")), Duration::ZERO);
+        assert_eq!(parse_watchdog_ms(Some("garbage")), Duration::ZERO);
+        assert_eq!(parse_watchdog_ms(Some("250")), Duration::from_millis(250));
     }
 
     /// A RESEND_RANGE_ERROR datagram can name u32::MAX..u32::MAX; the
@@ -1558,7 +2065,7 @@ mod tests {
         for (i, chunk) in payload.chunks(CHUNK).enumerate() {
             r.on_datagram(&core, &payload_dgram(1, (i + 1) as u32, chunk));
         }
-        r.on_datagram(&core, &trailer_dgram_height(1, 2));
+        r.on_datagram(&core, &trailer_dgram_height(1, 2, 3));
         assert_eq!(r.stats().frames_delivered, 1);
         assert_eq!(r.stats().frames_dropped_incomplete, 0);
     }
@@ -1571,7 +2078,7 @@ mod tests {
         let mut r = GvspReassembler::new();
         r.on_datagram(&core, &leader_dgram(1, 1));
         r.on_datagram(&core, &payload_dgram(1, 1, &[0xAA]));
-        r.on_datagram(&core, &trailer_dgram_height(1, 2));
+        r.on_datagram(&core, &trailer_dgram_height(1, 2, 2));
         assert_eq!(r.stats().frames_delivered, 0);
         assert_eq!(r.stats().frames_dropped_incomplete, 1);
     }

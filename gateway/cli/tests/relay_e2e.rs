@@ -47,6 +47,10 @@ fn start(legacy_stream: bool) -> Stack {
 /// Like [`start`] but lets the simulated camera emit extended-chunk GVSP
 /// blocks (GigE Vision 3.0 §25.1) for the chunk-relay tests.
 fn start_with(legacy_stream: bool, chunk: Option<ChunkEmit>) -> Stack {
+    start_full(legacy_stream, chunk, None)
+}
+
+fn start_full(legacy_stream: bool, chunk: Option<ChunkEmit>, ext: Option<&[u8]>) -> Stack {
     let cam = SimCamera::with_stream(
         SimConfig {
             mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
@@ -77,7 +81,7 @@ fn start_with(legacy_stream: bool, chunk: Option<ChunkEmit>) -> Stack {
     CameraBack::write_reg(&mut back, reg::CCP, reg::CCP_EXCLUSIVE_ACCESS).expect("CCP(EA) downstream");
     let back: SharedBack = Arc::new(Mutex::new(back));
     let raw_xml = back.lock().unwrap().fetch_xml().expect("fetch camera XML");
-    let xml = Arc::new(XmlMerger::new_with_endian(&raw_xml, None, true).expect("merge camera XML"));
+    let xml = Arc::new(XmlMerger::new_with_endian(&raw_xml, ext, true).expect("merge camera XML"));
     // GigE device events: the sim really has a message channel, and the
     // producer backend relays its events to whoever opens the virtual
     // device's message channel.
@@ -886,45 +890,80 @@ fn packet_resend_is_answered_from_the_block_cache() {
         .write_reg(reg::SCP0, reg::scp_make(rx.local_addr().unwrap().port()))
         .unwrap();
 
-    // Receive one complete block and remember its id + a payload packet id.
-    let mut block_id = 0u64;
-    let mut payload_id = 0u32;
-    let mut buf = [0u8; 65536];
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(Instant::now() < deadline, "no complete block received");
-        let (n, _) = rx.recv_from(&mut buf).expect("gvsp datagram");
-        let (hdr, _) = GvspHeader::decode_auto(&buf[..n]).expect("gvsp header");
-        match hdr.packet_format {
-            PACKET_FORMAT_DATA_PAYLOAD => {
-                block_id = hdr.block_id;
-                payload_id = hdr.packet_id;
+    // Keep the last few complete (block_id, payload_id) pairs. The front cache
+    // only holds RESEND_MAX_BLOCKS (8) blocks, and under heavy parallel load on
+    // a multi-core host a single-block candidate can roll out of the cache in
+    // ~10 ms before a resend round-trip lands.
+    let collect_recent = |recent: &mut std::collections::VecDeque<(u64, u32)>| {
+        let mut block_id = 0u64;
+        let mut payload_id = 0u32;
+        let mut buf = [0u8; 65536];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && recent.len() < 4 {
+            rx.set_read_timeout(Some(Duration::from_millis(200))).ok();
+            let Ok((n, _)) = rx.recv_from(&mut buf) else {
+                continue;
+            };
+            let Some((hdr, _)) = GvspHeader::decode_auto(&buf[..n]) else {
+                continue;
+            };
+            match hdr.packet_format {
+                PACKET_FORMAT_DATA_PAYLOAD => {
+                    if hdr.block_id != block_id {
+                        block_id = hdr.block_id;
+                        payload_id = hdr.packet_id;
+                    }
+                }
+                PACKET_FORMAT_DATA_TRAILER if block_id != 0 && hdr.block_id == block_id => {
+                    if recent.back().map(|(b, _)| *b) != Some(block_id) {
+                        recent.push_back((block_id, payload_id));
+                        while recent.len() > 4 {
+                            recent.pop_front();
+                        }
+                    }
+                }
+                _ => {}
             }
-            PACKET_FORMAT_DATA_TRAILER if block_id != 0 => break,
-            _ => {}
         }
-    }
+    };
+    let mut recent = std::collections::VecDeque::new();
+    collect_recent(&mut recent);
+    assert!(!recent.is_empty(), "no complete block received");
 
-    // Ask for the captured payload packet again.
-    s.remote.packet_resend(0, block_id, payload_id, payload_id);
+    // Ask for the captured payload packet again (retrying with fresher blocks
+    // if scheduling delayed all candidates past the cache window).
+    let mut buf = [0u8; 65536];
     let mut resent_flag = None;
+    let mut matched_block = 0u64;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        rx.set_read_timeout(Some(Duration::from_millis(200))).ok();
-        let Ok((n, _)) = rx.recv_from(&mut buf) else {
-            continue;
-        };
-        let Some((hdr, _)) = GvspHeader::decode_auto(&buf[..n]) else {
-            continue;
-        };
-        if hdr.block_id == block_id
-            && hdr.packet_id == payload_id
-            && hdr.status == GEV_STATUS_PACKET_RESEND
-        {
-            resent_flag = Some(hdr.flag);
-            break;
+    while Instant::now() < deadline && resent_flag.is_none() {
+        let candidates: Vec<(u64, u32)> = recent.iter().copied().collect();
+        for (b, p) in &candidates {
+            s.remote.packet_resend(0, *b, *p, *p);
+        }
+        let try_deadline = (Instant::now() + Duration::from_millis(300)).min(deadline);
+        while Instant::now() < try_deadline {
+            rx.set_read_timeout(Some(Duration::from_millis(50))).ok();
+            let Ok((n, _)) = rx.recv_from(&mut buf) else {
+                continue;
+            };
+            let Some((hdr, _)) = GvspHeader::decode_auto(&buf[..n]) else {
+                continue;
+            };
+            if hdr.status == GEV_STATUS_PACKET_RESEND
+                && candidates.iter().any(|(b, p)| *b == hdr.block_id && *p == hdr.packet_id)
+            {
+                resent_flag = Some(hdr.flag);
+                matched_block = hdr.block_id;
+                break;
+            }
+        }
+        if resent_flag.is_none() {
+            recent.clear();
+            collect_recent(&mut recent);
         }
     }
+    let block_id = matched_block;
     let flag = resent_flag.expect("resent datagram within 5 s");
     assert_ne!(
         flag & GEV_FLAG_PACKET_RESEND,
@@ -1144,6 +1183,16 @@ fn stream_registers_round_and_freeze_while_streaming() {
         reg::scps_packet_size(s.remote.read_reg(reg::SCPS0).unwrap()),
         2000,
         "unaligned size rounds down to the nearest supported value"
+    );
+    // Hosts such as NI-IMAQdx do not read SCPS0 back after writing: a
+    // requested 8000 must stay 8000 even on an MTU-1500 link, otherwise the
+    // host lays payload packets out at 7952-byte offsets while the wire
+    // carries clamped packets and the image is scrambled.
+    s.remote.write_reg(reg::SCPS0, reg::scps_make(8000)).unwrap();
+    assert_eq!(
+        reg::scps_packet_size(s.remote.read_reg(reg::SCPS0).unwrap()),
+        8000,
+        "requested packet size is kept verbatim (no silent MTU clamp)"
     );
 
     // Open the channel with the packet size the recv helper expects.
@@ -1499,5 +1548,84 @@ fn pending_ack_covers_scp0_in_a_multi_register_write() {
         u16::from_be_bytes([reply[2], reply[3]]),
         WRITEREG_ACK
     );
+    s.remote.write_reg(reg::SCP0, 0).unwrap();
+}
+
+/// R-567s: on a relay whose served XML exposes AcquisitionStart, opening
+/// SCP0 must not emit regular stream packets before AcquisitionStart (the
+/// host's test-packet window must stay clean and SCPSx writable).
+#[test]
+fn relay_holds_regular_stream_until_acquisition_start_r567s() {
+    use std::net::Ipv4Addr as Ipv4;
+    let start_addr = vgige_core::CUSTOM_BASE + 20 * 4;
+    let stop_addr = vgige_core::CUSTOM_BASE + 21 * 4;
+    let ext = format!(
+        "<Group Comment=\"TestAcq\">\
+         <Command Name=\"AcquisitionStart\" NameSpace=\"Standard\"><pValue>AcqStartReg</pValue><CommandValue>1</CommandValue></Command>\
+         <IntReg Name=\"AcqStartReg\" NameSpace=\"Custom\"><Address>0x{start_addr:08X}</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>BigEndian</Endianess></IntReg>\
+         <Command Name=\"AcquisitionStop\" NameSpace=\"Standard\"><pValue>AcqStopReg</pValue><CommandValue>1</CommandValue></Command>\
+         <IntReg Name=\"AcqStopReg\" NameSpace=\"Custom\"><Address>0x{stop_addr:08X}</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>BigEndian</Endianess></IntReg>\
+         </Group>"
+    );
+    let s = start_full(false, None, Some(ext.as_bytes()));
+    s.remote
+        .write_reg(reg::SCDA0, u32::from(Ipv4::LOCALHOST))
+        .unwrap();
+    s.remote
+        .write_reg(reg::SCPS0, reg::scps_make(1500))
+        .unwrap();
+    let rx = UdpSocket::bind((Ipv4::LOCALHOST, 0)).unwrap();
+    rx.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+    s.remote
+        .write_reg(reg::SCP0, reg::scp_make(rx.local_addr().unwrap().port()))
+        .unwrap();
+
+    // Quiet window: no regular packets before AcquisitionStart.
+    let mut buf = [0u8; 65536];
+    let quiet_deadline = Instant::now() + Duration::from_millis(120);
+    let mut early_packets = 0usize;
+    while Instant::now() < quiet_deadline {
+        if let Ok((n, _)) = rx.recv_from(&mut buf) {
+            let _ = n;
+            early_packets += 1;
+        }
+    }
+    assert_eq!(early_packets, 0, "no regular GVSP packets before AcquisitionStart (R-567s)");
+
+    // SCPSx must still be writable (not BUSY) and the fired test packet arrives.
+    let fire_val = reg::scps_make(1500) | reg::SCPS_FIRE_TEST_PACKET | reg::SCPS_DO_NOT_FRAGMENT;
+    assert!(s.remote.write_reg(reg::SCPS0, fire_val).is_ok(), "SCPS writable during negotiation");
+    rx.set_read_timeout(Some(Duration::from_millis(2000))).unwrap();
+    let mut got_test = false;
+    let tp_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < tp_deadline {
+        let Ok((n, _)) = rx.recv_from(&mut buf) else { continue };
+        if n == (1500 - 28) {
+            if let Some((hdr, _)) = GvspHeader::decode_auto(&buf[..n]) {
+                if hdr.block_id == 0 {
+                    got_test = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(got_test, "test packet arrives cleanly in the R-567s window");
+
+    s.remote.write_reg(start_addr, 1).unwrap();
+    rx.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let mut payload_packets = 0usize;
+    let data_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < data_deadline && payload_packets < 5 {
+        if let Ok((n, _)) = rx.recv_from(&mut buf) {
+            if let Some((hdr, _)) = GvspHeader::decode_auto(&buf[..n]) {
+                if hdr.packet_format == PACKET_FORMAT_DATA_PAYLOAD && hdr.block_id != 0 {
+                    payload_packets += 1;
+                }
+            }
+        }
+    }
+    assert!(payload_packets >= 5, "regular payload packets flow after AcquisitionStart");
+
+    s.remote.write_reg(stop_addr, 1).unwrap();
     s.remote.write_reg(reg::SCP0, 0).unwrap();
 }

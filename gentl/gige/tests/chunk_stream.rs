@@ -135,9 +135,9 @@ fn extended_chunk_frames_expose_the_genTL_chunk_layout() {
         GC_ERR_SUCCESS
     );
 
-    // Buffers are sized from the camera's PayloadSize (= image only here);
-    // a chunk-carrying frame needs the whole valid payload, so announce a
-    // little extra like a consumer that read the chunk-aware PayloadSize.
+    // Pre-start PayloadSize from XML covers the image; once the extended
+    // trailer is decoded, STREAM_INFO_PAYLOAD_SIZE grows to the valid
+    // image+chunk byte count (checked below against SIZE_FILLED).
     let mut buffers: Vec<Vec<u8>> = (0..2).map(|_| vec![0u8; PAYLOAD_LEN + 64]).collect();
     let mut handles: Vec<BufferHandle> = Vec::new();
     for (i, buf) in buffers.iter_mut().enumerate() {
@@ -198,6 +198,23 @@ fn extended_chunk_frames_expose_the_genTL_chunk_layout() {
         GC_ERR_SUCCESS
     );
     assert_eq!(filled, PAYLOAD_LEN, "image + image tag + chunk block");
+    // STREAM_INFO_PAYLOAD_SIZE must not stay at image-only size once an
+    // extended-chunk frame has been delivered (GenTL 1.6 §6.4.4).
+    let mut stream_payload = 0usize;
+    let mut sp_type: InfoDataType = 0;
+    let mut sp_size = std::mem::size_of::<usize>();
+    assert_eq!(
+        DSGetInfo(
+            ds,
+            7, /* STREAM_INFO_PAYLOAD_SIZE */
+            &mut sp_type,
+            (&mut stream_payload as *mut usize).cast(),
+            &mut sp_size
+        ),
+        GC_ERR_SUCCESS
+    );
+    assert_eq!(stream_payload, PAYLOAD_LEN);
+    assert!(stream_payload >= filled);
     let mut frame_id: u64 = 0;
     assert_eq!(
         info_value(ds, BUFFER_INFO_FRAMEID, buffer_handle, &mut frame_id),

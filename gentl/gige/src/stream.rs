@@ -57,6 +57,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use gentl_core::diag::LogLevel;
 use gentl_core::ds::DsCore;
 use gentl_core::error::{GentlError, GentlResult};
 use gentl_core::event_queue::EventQueue;
@@ -186,8 +187,8 @@ fn set_rx_affinity(mask: usize) {
 struct ChannelCtx {
     /// Channel number x of the SCPx/SCPSx/SCPDx/SCDAx address map.
     index: u16,
-    /// Local GVSP socket, bound at open to 0.0.0.0:0; its port is written
-    /// into SCPx at start.
+    /// Local GVSP socket, bound at open to the route-selected local IP; its
+    /// port is written into SCPx at start.
     socket: UdpSocket,
     receiver: Mutex<Option<JoinHandle<()>>>,
     stop: Arc<AtomicBool>,
@@ -198,21 +199,40 @@ struct ChannelCtx {
     /// closes only opened channels.
     opened: Mutex<bool>,
     /// Granted SO_RCVBUF in bytes (getsockopt readback; 0 = the
-    /// setsockopt failed and the OS default is in effect). QoI diagnostic
-    /// (see [`desired_rcvbuf_kb`]): the OS clamps the request to a kernel
-    /// maximum, so only the readback is truthful. Kept for inspection —
-    /// nothing reads it outside the unit test yet.
-    #[allow(dead_code)]
+    /// setsockopt failed and the OS default is in effect). Linux reports
+    /// double the requested bytes in its socket accounting.
     so_rcvbuf: usize,
+}
+
+/// True when the kernel-granted SO_RCVBUF falls short of the request
+/// (Linux doubles the value on getsockopt for accounting).
+fn rcvbuf_shortfall(requested_bytes: usize, granted_bytes: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        granted_bytes == 0 || granted_bytes / 2 < requested_bytes
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        granted_bytes < requested_bytes
+    }
 }
 
 impl ChannelCtx {
     fn new(index: u16, socket: UdpSocket) -> Self {
-        // A-tier receive tuning (QoI — the spec is silent on host socket
-        // options; docs/20-design/gige-100g-rx-design.md §8 motivates deep receive
-        // buffers). Applied before the channel opens so the negotiation
-        // window already benefits.
-        let so_rcvbuf = apply_so_rcvbuf(&socket, desired_rcvbuf_kb());
+        // Applied before the channel opens so the negotiation window
+        // already benefits.
+        let requested_kb = desired_rcvbuf_kb();
+        let so_rcvbuf = apply_so_rcvbuf(&socket, requested_kb);
+        if rcvbuf_shortfall(requested_kb as usize * 1024, so_rcvbuf) {
+            gentl_core::diag_log!(
+                LogLevel::Warn,
+                "gige-stream",
+                "ch={} SO_RCVBUF requested={} effective={} — tune net.core.rmem_max / SO_RCVBUF limits",
+                index,
+                requested_kb as usize * 1024,
+                so_rcvbuf
+            );
+        }
         ChannelCtx {
             index,
             socket,
@@ -499,6 +519,7 @@ fn drain_socket(socket: &UdpSocket) {
 /// payload packet (see [`crate::gvsp_receiver::GvspReassembler`]), so the
 /// SCPSx readback is not needed here; negotiation still writes SCPSx on
 /// the device, which is what the §11.7 contract is about.
+#[allow(clippy::too_many_arguments)]
 fn open_channel(
     c: &GvcpClient,
     x: u32,
@@ -509,6 +530,8 @@ fn open_channel(
     spec_version_major: u16,
     xml_packet_size: Option<u32>,
     xml_packet_size_max: Option<u32>,
+    so_rcvbuf: usize,
+    n_channels: usize,
 ) -> GentlResult<()> {
     if registers::scp_host_port(c.read_reg(registers::scp(x))?) != 0 {
         c.write_reg(registers::scp(x), registers::scp_make(0))?;
@@ -531,6 +554,7 @@ fn open_channel(
         // firing one hangs the GVCP stack until power-cycle (real LeadingOE
         // camera, 2026-11-27). In the skipped case the XML maximum (capped) is
         // used directly; the search remains the fallback when XML is silent.
+        let mtu_total = crate::sys::nic_ipv4_mtu(local_ip).unwrap_or(1500);
         let selected = match desired_packet_size() {
             0 => {
                 let start_with_search =
@@ -543,6 +567,7 @@ fn open_channel(
                             factory_scps,
                             xml_packet_size,
                             xml_packet_size_max,
+                            mtu_total,
                         )
                     })
                 } else {
@@ -552,17 +577,87 @@ fn open_channel(
                         factory_scps,
                         xml_packet_size,
                         xml_packet_size_max,
+                        mtu_total,
                     )
                 }
             }
-            fixed => fixed_packet_size(c, x, fixed),
+            fixed => {
+                if fixed > mtu_total.saturating_sub(28) {
+                    gentl_core::diag_log!(
+                        LogLevel::Warn,
+                        "gige-stream",
+                        "ch={} fixed packet size {} exceeds NIC MTU {} (operator override kept)",
+                        x,
+                        fixed,
+                        mtu_total
+                    );
+                }
+                fixed_packet_size(c, x, fixed)
+            }
         };
-        if selected.is_none() {
+        if let Some(sz) = selected {
+            // The §11.7 search leaves SCPSx at its last probe (or fire flag
+            // set); write the negotiated size back and read back the
+            // device-rounded value. Devices that block plain SCPSx writes on
+            // an open channel (§36.58) still accept the fire-carrying
+            // negotiation write; the emitted test packet is then drained
+            // before the receiver thread starts.
+            let mut write_res =
+                c.write_reg(registers::scps(x), registers::scps_make(sz));
+            if write_res.is_err() {
+                write_res = c.write_reg(
+                    registers::scps(x),
+                    registers::scps_make(sz)
+                        | registers::SCPS_FIRE_TEST_PACKET
+                        | registers::SCPS_DO_NOT_FRAGMENT,
+                );
+            }
+            match write_res {
+                Ok(()) => {
+                    drain_socket(socket);
+                    let raw = c
+                        .read_reg(registers::scps(x))
+                        .unwrap_or_else(|_| registers::scps_make(sz));
+                    gentl_core::diag_log!(
+                        LogLevel::Info,
+                        "gige-stream",
+                        "ch={}/{} scps={} (raw=0x{:08x}, mtu={}) so_rcvbuf={}",
+                        x,
+                        n_channels,
+                        registers::scps_packet_size(raw),
+                        raw,
+                        mtu_total,
+                        so_rcvbuf
+                    );
+                }
+                Err(e) => {
+                    gentl_core::diag_log!(
+                        LogLevel::Warn,
+                        "gige-stream",
+                        "ch={} failed to write back negotiated SCPS {}: {}",
+                        x,
+                        sz,
+                        e
+                    );
+                    if let Some(raw) = factory_scps {
+                        let _ = c.write_reg(registers::scps(x), raw);
+                    }
+                    drain_socket(socket);
+                }
+            }
+        } else {
             if let Some(raw) = factory_scps {
                 let _ = c.write_reg(registers::scps(x), raw);
             }
+            drain_socket(socket);
+            gentl_core::diag_log!(
+                LogLevel::Warn,
+                "gige-stream",
+                "ch={} packet-size negotiation/fallback failed; restored factory SCPS {:?}",
+                x,
+                factory_scps.map(registers::scps_packet_size)
+            );
         }
-        drain_socket(socket);
         Ok(())
     })();
     if result.is_err() {
@@ -590,23 +685,32 @@ fn test_packet_search_allowed(
     !(spec_version_major < 2 && xml_packet_size_max.is_some())
 }
 
+/// Clamp an automatically chosen total packet size (IP+UDP+GVSP headers
+/// included) to the NIC MTU payload budget (`mtu - 28`), keeping a floor of
+/// 576 total bytes for minimal-path-MTU links.
+fn clamp_auto_packet_size(candidate: u32, mtu_total: u32) -> u32 {
+    let mtu_payload = mtu_total.saturating_sub(28);
+    let cap = mtu_payload.max(576);
+    candidate.min(cap)
+}
+
 fn fallback_packet_size(
     c: &GvcpClient,
     x: u32,
     factory_scps: Option<u32>,
     xml_packet_size: Option<u32>,
     xml_packet_size_max: Option<u32>,
+    mtu_total: u32,
 ) -> Option<u32> {
     let factory_size = factory_scps.map(registers::scps_packet_size);
-    // The XML maximum first (capped): when the test packet never arrives this
-    // is the only spec-declared hint of what the device can carry, and a
-    // too-small factory stride can make the camera drop payload packets at
-    // high frame rates (real 1.2 camera: factory 1400, XML max 8000).
-    let xml_max = xml_packet_size_max.map(|size| size.min(FALLBACK_PACKET_SIZE_CAP));
+    // The XML maximum first (capped at 8 KiB and the NIC MTU): when the test
+    // packet never arrives this is the spec-declared hint of what the device
+    // can carry, clamped so automatic mode never asks for IP fragmentation.
+    let clamp = |size: u32| clamp_auto_packet_size(size, mtu_total);
+    let xml_max = xml_packet_size_max.map(|size| clamp(size.min(FALLBACK_PACKET_SIZE_CAP)));
+    let candidates = [xml_max, xml_packet_size.map(clamp), factory_size.map(clamp)];
     let granted =
-        first_accepted_packet_size([xml_max, xml_packet_size, factory_size], |size| {
-            fixed_packet_size(c, x, size)
-        });
+        first_accepted_packet_size(candidates, |size| fixed_packet_size(c, x, size));
     if granted.is_none() {
         if let Some(raw) = factory_scps {
             let _ = c.write_reg(registers::scps(x), raw);
@@ -683,7 +787,12 @@ impl GevDataStream {
     /// and read the tick frequency, then bind one local socket per
     /// channel. Does not touch the device's channel state.
     pub fn open(device: &Arc<GevDevice>) -> GentlResult<Arc<Self>> {
+        if device.control_lost.load(Ordering::SeqCst) {
+            return Err(GentlError::AccessDenied);
+        }
         let control = device.client.clone();
+        let bind_ip = local_ip_for(Ipv4Addr::from(device.discovery.current_ip))
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
         let (n_channels, tick_freq) = {
             let c = control
                 .lock()
@@ -727,7 +836,7 @@ impl GevDataStream {
             // A bind failure of a secondary channel degrades to the
             // channels already bound; channel 0 must bind or the stream
             // is unusable (historical single-channel behavior).
-            match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+            match UdpSocket::bind((bind_ip, 0)) {
                 Ok(socket) => channels.push(ChannelCtx::new(x as u16, socket)),
                 Err(e) if x == 0 => return Err(GentlError::from(e)),
                 Err(_) => break,
@@ -748,6 +857,10 @@ impl GevDataStream {
         // too late (ld-style pre-start checks see 0 and refuse to start).
         if let Some(size) = device.payload_size() {
             stream.core.set_expected_payload_size(size);
+        }
+        if let Ok(mut live) = device.live_streams.lock() {
+            live.retain(|w| w.strong_count() > 0);
+            live.push(Arc::downgrade(&stream));
         }
         Ok(stream)
     }
@@ -771,6 +884,9 @@ impl GevDataStream {
     /// fails the start, matching the historical single-channel behavior.
     pub fn start(self: &Arc<Self>) -> GentlResult<()> {
         let device = self.parent.upgrade().ok_or(GentlError::InvalidHandle)?;
+        if device.control_lost.load(Ordering::SeqCst) {
+            return Err(GentlError::AccessDenied);
+        }
         // A ROI/PixelFormat change between stream open and start changes
         // PayloadSize (GigE Vision 3.0 §37.5.3): re-read before the stream
         // channel opens so a pre-start DSGetInfo query is current.
@@ -797,15 +913,40 @@ impl GevDataStream {
             let spec_version_major = device.discovery.spec_version_major;
             // §16.7 (R-197ca): resend only when the device declares the
             // PACKETRESEND capability and the operator did not switch it off.
+            let resend_wanted = desired_resend();
             let resend_cfg = crate::gvsp_receiver::ResendConfig {
-                enabled: device.packet_resend_supported && desired_resend(),
+                enabled: device.packet_resend_supported && resend_wanted,
                 frame_retention: desired_frame_retention(),
             };
+            gentl_core::diag_log!(
+                LogLevel::Info,
+                "gige-stream",
+                "resend cfg enabled={} packet_resend_supported={} desired={}",
+                resend_cfg.enabled,
+                device.packet_resend_supported,
+                resend_wanted
+            );
             // Read the XML's factory/default and maximum packet size before
-            // any test packet search writes SCPSx. Used only as the channel-0
-            // fallback; other channels keep their own factory value.
+            // any test packet search writes SCPSx. Channel 0's XML maximum
+            // also guards secondary channels of the same device from firing
+            // risky test packets when their XML max hint is absent; other
+            // channels still prefer their own XML current / factory SCPS.
             let (xml_packet_size, xml_packet_size_max) = device.stream_packet_size_hints();
+            // Dedicated PACKETRESEND socket sender cloned from GVCP once;
+            // resend requests never wait on the control Mutex (§16.7).
+            let resend_sender = if resend_cfg.enabled {
+                let c = self
+                    .control
+                    .lock()
+                    .map_err(|_| GentlError::Io("client lock poisoned".into()))?;
+                Some(c.resend_sender())
+            } else {
+                None
+            };
+            let initial_extended_ids = spec_version_major >= 3;
+            let expected_src = Some(Ipv4Addr::from(device.discovery.current_ip));
             let channels = self.channels.lock().unwrap();
+            let n_channels = channels.len();
             let mut opened = 0usize;
             let mut first_err: Option<GentlError> = None;
             for idx in 0..channels.len() {
@@ -816,7 +957,7 @@ impl GevDataStream {
                     .map_err(GentlError::from)?
                     .port();
                 let hint = if x == 0 { xml_packet_size } else { None };
-                let hint_max = if x == 0 { xml_packet_size_max } else { None };
+                let hint_max = xml_packet_size_max;
                 let res = {
                     let c = self
                         .control
@@ -832,6 +973,8 @@ impl GevDataStream {
                         spec_version_major,
                         hint,
                         hint_max,
+                        channels[idx].so_rcvbuf,
+                        n_channels,
                     )
                 };
                 match res {
@@ -844,10 +987,12 @@ impl GevDataStream {
                         let stop = channels[idx].stop.clone();
                         let kill = channels[idx].kill.clone();
                         let stats = channels[idx].stats.clone();
-                        let resend = resend_cfg.enabled.then(|| crate::gvsp_receiver::ResendHandle {
-                            client: self.control.clone(),
-                            channel: x as u16,
-                            config: resend_cfg,
+                        let resend = resend_sender.clone().map(|sender| {
+                            crate::gvsp_receiver::ResendHandle {
+                                sender,
+                                channel: x as u16,
+                                config: resend_cfg,
+                            }
                         });
                         let name = format!("gvsp-recv-{}-ch{x}", device.id);
                         let me = self.clone();
@@ -859,7 +1004,17 @@ impl GevDataStream {
                                 if let Some(mask) = rx_affinity {
                                     set_rx_affinity(mask);
                                 }
-                                receiver_loop(sock, sink, stop, kill, stats, me, resend)
+                                receiver_loop(
+                                    sock,
+                                    sink,
+                                    stop,
+                                    kill,
+                                    stats,
+                                    me,
+                                    resend,
+                                    expected_src,
+                                    initial_extended_ids,
+                                )
                             }) {
                             Ok(handle) => handle,
                             Err(e) => {
@@ -906,8 +1061,69 @@ impl GevDataStream {
         self.core.abort_engine();
         if let Ok(events) = self.events.lock() {
             for ev in events.values() {
-                ev.queue.kill_one();
+                ev.queue.abort_all();
             }
+        }
+    }
+
+    /// Heartbeat lost CCP ownership: stop the acquisition engine and wake
+    /// every DS event waiter with GC_ERR_ABORT (§10.5 / GenTL §6.3.7).
+    pub fn abort_for_control_loss(&self) {
+        self.core.abort_engine();
+        if let Ok(events) = self.events.lock() {
+            for ev in events.values() {
+                ev.queue.abort_all();
+            }
+        }
+    }
+
+    fn log_stats_summary(&self, reason: &str) {
+        let mut total = ReceiverStats::default();
+        if let Ok(channels) = self.channels.lock() {
+            for ch in channels.iter() {
+                if let Ok(s) = ch.stats.lock() {
+                    total.merge(&s);
+                }
+            }
+        }
+        gentl_core::diag_log!(
+            LogLevel::Info,
+            "gige-stream",
+            "stream {} stats: datagrams={} payload_bytes={} frames_completed={} frames_delivered={} resend_recovered={} resend_requests={} resend_pkts={} incomplete_drops={} no_buffer_drops={} too_small_drops={} not_acq_drops={} unsup_drops={} orphan={} foreign={} ignored={} engine_delivered={} engine_started={} engine_underrun={}",
+            reason,
+            total.datagrams,
+            total.payload_bytes,
+            total.frames_completed,
+            total.frames_delivered,
+            total.resend_recovered,
+            total.resend_requests,
+            total.resend_packets,
+            total.frames_dropped_incomplete,
+            total.frames_dropped_no_buffer,
+            total.frames_dropped_too_small,
+            total.frames_dropped_not_acquiring,
+            total.frames_dropped_unsupported,
+            total.orphan_packets,
+            total.foreign_block_packets,
+            total.ignored_datagrams,
+            self.core.num_delivered(),
+            self.core.num_started_buffers(),
+            self.core.num_underrun()
+        );
+        let drops = total.frames_dropped_incomplete
+            + total.frames_dropped_too_small
+            + total.frames_dropped_unsupported;
+        if drops > 0 || self.core.num_underrun() > 0 {
+            gentl_core::diag_log!(
+                LogLevel::Warn,
+                "gige-stream",
+                "{} stream summary has drops={} no_buffer={} underrun={} resend_unavailable={}",
+                reason,
+                drops,
+                total.frames_dropped_no_buffer,
+                self.core.num_underrun(),
+                total.resend_unavailable
+            );
         }
     }
 
@@ -929,12 +1145,14 @@ impl GevDataStream {
                 let mut opened = ch.opened.lock().unwrap();
                 if *opened {
                     // 0 closes the channel (spec §36.57).
-                    let _ =
-                        c.write_reg(registers::scp(u32::from(ch.index)), registers::scp_make(0));
+                    let _ = c
+                        .write_reg(registers::scp(u32::from(ch.index)), registers::scp_make(0));
                     *opened = false;
                 }
             }
         }
+        drop(channels);
+        self.log_stats_summary(if kill { "kill-stop" } else { "normal-stop" });
     }
 
     /// `DSClose` cleanup: stop the engine, kill event registrations, free
@@ -942,6 +1160,8 @@ impl GevDataStream {
     pub fn close(&self) {
         if self.is_running() {
             self.stop(false);
+        } else {
+            self.log_stats_summary("close");
         }
         for ev in self.events.lock().unwrap().values() {
             ev.queue.mark_dead();
@@ -1096,6 +1316,202 @@ mod tests {
             });
         assert_eq!(selected, Some(8000));
         assert_eq!(tried, vec![8000]);
+    }
+
+    /// Receiver-fatal recovery aborts every waiter on the DS event queue
+    /// (abort_all), not just one waiter (kill_one).
+    #[test]
+    fn receiver_fatal_aborts_all_waiting_event_threads() {
+        use gentl_core::event_queue::WaitResult;
+        use gentl_core::types::EVENT_NEW_BUFFER;
+
+        let control_client = GvcpClient::connect(Ipv4Addr::LOCALHOST, 9).unwrap();
+        let stream = Arc::new(GevDataStream {
+            parent: Weak::new(),
+            core: Arc::new(DsCore::new()),
+            control: Arc::new(Mutex::new(control_client)),
+            channels: Mutex::new(Vec::new()),
+            tick_freq: None,
+            events: Mutex::new(HashMap::new()),
+            buffer_handles: Mutex::new(HashMap::new()),
+        });
+        let module = stream.register_event(EVENT_NEW_BUFFER).unwrap();
+        assert!(stream.core.start_acquisition(u64::MAX).is_ok());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let q = module.queue.clone();
+            let tx = tx.clone();
+            threads.push(std::thread::spawn(move || {
+                tx.send(matches!(q.wait(Duration::from_secs(10)), WaitResult::Killed))
+                    .unwrap();
+            }));
+        }
+        drop(tx);
+        std::thread::sleep(Duration::from_millis(50));
+        stream.on_receiver_fatal();
+        assert!(module.queue.is_fatal());
+        let results: Vec<bool> = rx.iter().collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(results.len(), 4);
+        assert!(results.into_iter().all(|killed| killed));
+        assert!(!stream.core.is_grabbing(), "engine aborted by fatal");
+    }
+
+    /// §11.7 negotiation leaves SCPSx at the last (failed) probe candidate;
+    /// open_channel must write the best negotiated size back (no fire bit)
+    /// and leave the device register at that rounded value (R-562st).
+    #[test]
+    fn open_channel_writes_back_best_negotiated_scps() {
+        use gentl_gvcp::gvsp::{
+            GvspHeader, GVSP_HEADER_LEN, PACKET_FORMAT_DATA_PAYLOAD,
+        };
+        use gentl_gvcp::{DeviceHandler, DiscoveryInfo, GvcpServer};
+
+        struct ScpsMock {
+            scp: std::sync::Mutex<u32>,
+            scps: std::sync::Mutex<u32>,
+            target: std::net::SocketAddr,
+            udp: UdpSocket,
+            max_test_total: u32,
+            block_plain: bool,
+        }
+
+        impl DeviceHandler for ScpsMock {
+            fn discovery_info(&self) -> DiscoveryInfo {
+                DiscoveryInfo {
+                    spec_version_major: 3,
+                    spec_version_minor: 0,
+                    device_mode: 0,
+                    mac: [0; 6],
+                    ip_config_options: 0,
+                    ip_config_current: 0,
+                    current_ip: u32::from(Ipv4Addr::LOCALHOST),
+                    current_subnet_mask: 0,
+                    default_gateway: 0,
+                    manufacturer_name: String::new(),
+                    model_name: String::new(),
+                    device_version: String::new(),
+                    manufacturer_info: String::new(),
+                    serial_number: String::new(),
+                    user_defined_name: String::new(),
+                }
+            }
+            fn read_reg(&self, addr: u32) -> Result<u32, u16> {
+                match addr {
+                    registers::SCP0 => Ok(*self.scp.lock().unwrap()),
+                    registers::SCPS0 => Ok(*self.scps.lock().unwrap()),
+                    _ => Ok(0),
+                }
+            }
+            fn write_reg(&self, addr: u32, value: u32) -> Result<(), u16> {
+                match addr {
+                    registers::SCP0 => *self.scp.lock().unwrap() = value,
+                    registers::SCPS0 => {
+                        if self.block_plain
+                            && value & registers::SCPS_FIRE_TEST_PACKET == 0
+                        {
+                            return Err(0x8007);
+                        }
+                        let requested = registers::scps_packet_size(value);
+                        let rounded = 48 + ((requested.clamp(49, 65_535) - 48) / 8) * 8;
+                        *self.scps.lock().unwrap() = registers::scps_make(rounded);
+                        if value & registers::SCPS_FIRE_TEST_PACKET != 0
+                            && rounded <= self.max_test_total
+                        {
+                            let total = rounded as usize;
+                            let mut pkt = vec![0u8; total - 28];
+                            let mut h = [0u8; GVSP_HEADER_LEN];
+                            GvspHeader {
+                                status: 0,
+                                flag: 0,
+                                extended_id: true,
+                                packet_format: PACKET_FORMAT_DATA_PAYLOAD,
+                                block_id: 0,
+                                packet_id: 0,
+                            }
+                            .encode(&mut h);
+                            pkt[..GVSP_HEADER_LEN].copy_from_slice(&h);
+                            let _ = self.udp.send_to(&pkt, self.target);
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            fn read_mem(&self, _addr: u32, count: u16) -> Result<Vec<u8>, u16> {
+                Ok(vec![0u8; count as usize])
+            }
+            fn write_mem(&self, _addr: u32, data: &[u8]) -> Result<(), u16> {
+                self.write_reg(0, u32::from_be_bytes([
+                    data.first().copied().unwrap_or(0),
+                    data.get(1).copied().unwrap_or(0),
+                    data.get(2).copied().unwrap_or(0),
+                    data.get(3).copied().unwrap_or(0),
+                ]))
+            }
+        }
+
+        for block_plain in [false, true] {
+            let stream_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let local_port = stream_sock.local_addr().unwrap().port();
+            let mock = ScpsMock {
+                scp: std::sync::Mutex::new(0),
+                scps: std::sync::Mutex::new(registers::scps_make(1448)),
+                target: (Ipv4Addr::LOCALHOST, local_port).into(),
+                udp: UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+                max_test_total: 2048,
+                block_plain,
+            };
+            let server = GvcpServer::start(0, mock).unwrap();
+            let client = GvcpClient::connect(
+                Ipv4Addr::LOCALHOST,
+                server.local_port().unwrap(),
+            )
+            .unwrap();
+
+            open_channel(
+                &client,
+                0,
+                Ipv4Addr::LOCALHOST,
+                local_port,
+                &stream_sock,
+                false,
+                3,
+                None,
+                None,
+                4096 * 1024,
+                1,
+            )
+            .unwrap();
+
+            let final_scps = client.read_reg(registers::SCPS0).unwrap();
+            assert_eq!(
+                registers::scps_packet_size(final_scps),
+                2048,
+                "final SCPSx is the negotiated optimum (block_plain={block_plain}), not the last failed probe"
+            );
+            assert_eq!(final_scps & registers::SCPS_FIRE_TEST_PACKET, 0);
+            assert_eq!(
+                registers::scp_host_port(client.read_reg(registers::SCP0).unwrap()),
+                local_port
+            );
+            server.stop();
+        }
+    }
+
+    /// Automatic packet-size fallback is clamped to `mtu - 28` (floor 576).
+    #[test]
+    fn clamp_auto_packet_size_respects_mtu_and_floor() {
+        assert_eq!(clamp_auto_packet_size(8000, 1500), 1472);
+        assert_eq!(clamp_auto_packet_size(1448, 1500), 1448);
+        assert_eq!(clamp_auto_packet_size(8000, 9000), 8000);
+        assert_eq!(clamp_auto_packet_size(500, 1500), 500);
+        assert_eq!(clamp_auto_packet_size(900, 600), 576);
+        assert_eq!(clamp_auto_packet_size(500, 500), 500);
     }
 
     /// Firing a §11.7 test packet is skipped for legacy devices that declare

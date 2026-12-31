@@ -12,10 +12,12 @@
 //! - IN transfers are submitted at the full acknowledge size (R-117ch);
 //!   devices terminate with a short packet or ZLP (R-118cd).
 //! - PENDING_ACK (R-36ch) re-arms the wait instead of completing it.
-//! - A command with the CommandResend flag is answered
-//!   U3V_STATUS_RESEND_NOT_SUPPORTED (R-134cd), so a timed-out command is
-//!   a hard error, not a resend candidate — retries happen only on
-//!   USB-level failures, with a fresh request_id.
+//! - No blind command retry on timeout or error: U3V answers CommandResend
+//!   with U3V_STATUS_RESEND_NOT_SUPPORTED (R-134cd), and non-idempotent
+//!   commands (WRITEMEM, action registers) may already have executed on the
+//!   device when the host misses the acknowledge. Re-sending with a fresh
+//!   request_id would execute them twice, so the failure is surfaced and
+//!   both control pipes are flushed/reset to resync the envelope.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -106,12 +108,13 @@ impl GenCpClient {
         self.transaction_with_id(command, expect_ack, request_id)
             .map_err(|e| {
                 // A failed exchange may leave a stale acknowledge in the
-                // pipe (e.g. we timed out but the device answered later).
-                // Flush the IN pipe so the next exchange starts clean;
-                // full endpoint-halt re-synchronization (§4.1.4.1.2) is a
-                // follow-up (docs/00-governance/OPEN-QUESTIONS.md UQ6) — on Linux the
-                // flush maps to clear_halt (see UsbPipe::flush).
+                // IN pipe (or a partial command on OUT); recover both
+                // endpoints (UQ6 / §4.1.4.1.2) before the next command.
+                // No SET ENDPOINT_HALT stall is generated deliberately.
+                self.out_pipe.flush();
+                self.out_pipe.reset_pipe();
                 self.in_pipe.flush();
+                self.in_pipe.reset_pipe();
                 e
             })
     }
@@ -122,40 +125,71 @@ impl GenCpClient {
         expect_ack: u16,
         request_id: u16,
     ) -> GentlResult<Vec<u8>> {
+        self.transaction_with_id_budget(command, expect_ack, request_id, MAX_CMD_TIMEOUT)
+    }
+
+    fn transaction_with_id_budget(
+        &self,
+        command: &[u8],
+        expect_ack: u16,
+        request_id: u16,
+        max_total: Duration,
+    ) -> GentlResult<Vec<u8>> {
+        let deadline = Instant::now() + max_total;
         self.out_pipe
             .write_bulk(command, self.mdrt + Duration::from_millis(500))?;
 
-        // One round = submit IN, wait, handle PENDING_ACK by waiting again.
-        let mut pending_rounds = 0u32;
+        // PENDING_ACK re-arms the wait within the total command deadline;
+        // request_id filtering rejects stale/unrelated acks without
+        // failing the current command.
         let mut wait = self.mdrt + Duration::from_millis(500);
-        let deadline = Instant::now() + MAX_CMD_TIMEOUT;
         loop {
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(GentlError::Timeout);
             }
+            let round_timeout = wait
+                .min(deadline.saturating_duration_since(now))
+                .max(Duration::from_millis(1));
             let mut buf = vec![0u8; self.in_size()];
-            let n = self.in_pipe.read_bulk(&mut buf, wait)?;
-            let transfer = &buf[..n as usize];
+            let n = self.in_pipe.read_bulk(&mut buf, round_timeout)?;
+            let n = (n as usize).min(buf.len());
+            if n == 0 {
+                continue;
+            }
+            let transfer = &buf[..n];
+            if transfer.len() < CMD_OVERHEAD {
+                return Err(GentlError::Io("short acknowledge transfer".into()));
+            }
+            let got_prefix =
+                u32::from_le_bytes([transfer[0], transfer[1], transfer[2], transfer[3]]);
+            if got_prefix != PREFIX_CONTROL {
+                return Err(GentlError::Io("bad acknowledge prefix".into()));
+            }
+            // Check request_id on the raw CCD before command_id matching
+            // (GenCP §4.3.1/§4.3.2): a late ack or PENDING_ACK belonging to
+            // a different request must not fail or extend this one.
+            let raw_ccd = AckCcd::decode(&transfer[packets::PREFIX_LEN..])
+                .ok_or_else(|| GentlError::Io("short acknowledge CCD".into()))?;
+            if raw_ccd.request_id != request_id {
+                continue;
+            }
+            if raw_ccd.command_id == PENDING_ACK {
+                // GenCP 4.4.5: the PendingAck carries the temporary
+                // timeout for this command, counted from the moment the
+                // PendingAck was sent. Only a matching request_id reached
+                // this branch, so an unrelated PendingAck cannot stretch it.
+                if let Some(ms) = packets::decode_pending_ack_timeout(transfer) {
+                    let extended =
+                        Duration::from_millis(u64::from(ms)).saturating_add(PENDING_ACK_MARGIN);
+                    wait = extended.max(self.mdrt + Duration::from_millis(500));
+                }
+                continue;
+            }
 
             let ccd: AckCcd =
                 match packets::decode_ack(PREFIX_CONTROL, transfer, expect_ack, request_id) {
                     Ok(c) => c,
-                    Err(AckError::UnexpectedCommand { got, .. }) if got == PENDING_ACK => {
-                        pending_rounds += 1;
-                        if pending_rounds > 8 {
-                            return Err(GentlError::Timeout);
-                        }
-                        // GenCP 4.4.5: the PendingAck carries the temporary
-                        // timeout for this command, counted from the moment
-                        // the PendingAck was sent. Re-arm the read with it
-                        // instead of polling at the MDRT cadence.
-                        if let Some(ms) = packets::decode_pending_ack_timeout(transfer) {
-                            let extended = Duration::from_millis(u64::from(ms))
-                                .saturating_add(PENDING_ACK_MARGIN);
-                            wait = extended.max(self.mdrt + Duration::from_millis(500));
-                        }
-                        continue;
-                    }
                     Err(AckError::RequestIdMismatch { .. }) => {
                         return Err(GentlError::Io(
                             "acknowledge request_id mismatch (device out of sync)".into(),
@@ -718,5 +752,102 @@ mod tests {
             done += n;
         }
         assert_eq!(done, data.len());
+    }
+
+    fn pending_ack_for(request_id: u16, ttc_ms: u16) -> Vec<u8> {
+        let mut scd = [0u8; 4];
+        scd[2..4].copy_from_slice(&ttc_ms.to_le_bytes());
+        packets::encode_ack(GENCP_SUCCESS, PENDING_ACK, request_id, &scd)
+    }
+
+    #[test]
+    fn unrelated_ack_ids_and_pending_acks_are_ignored() {
+        use crate::usbio::mock::{MockStep, ScriptPipe};
+        use std::sync::atomic::Ordering;
+
+        // First command uses request_id = 0 (client starts at 0).
+        let wrong_pending = pending_ack_for(99, 60_000);
+        let wrong_ack = packets::encode_readmem_ack(GENCP_SUCCESS, 42, &[0xEE; 4]);
+        let wrong_cmd_same_id = packets::encode_writemem_ack(GENCP_SUCCESS, 0, Some(4));
+        let right_ack = packets::encode_readmem_ack(GENCP_SUCCESS, 0, &[1, 2, 3, 4]);
+
+        let in_pipe = Arc::new(ScriptPipe::new(
+            64,
+            vec![
+                MockStep::Bytes(wrong_pending),
+                MockStep::Bytes(wrong_ack),
+                MockStep::Bytes(right_ack),
+            ],
+        ));
+        let out_pipe = Arc::new(ScriptPipe::new(64, vec![]));
+        let client = GenCpClient::new(out_pipe.clone(), in_pipe.clone());
+        let cmd = packets::encode_readmem(0, 0x1000, 4);
+        let ack = client
+            .transaction(&cmd, READMEM_ACK)
+            .expect("unrelated acks skipped");
+        assert_eq!(&ack[CMD_OVERHEAD..], &[1, 2, 3, 4]);
+        assert_eq!(
+            out_pipe.writes.lock().unwrap().len(),
+            1,
+            "command is never blindly re-sent"
+        );
+        assert_eq!(in_pipe.flushes.load(Ordering::SeqCst), 0);
+
+        // Wrong-command ack with matching request_id fails the command and
+        // triggers OUT+IN flush and reset recovery.
+        let out2 = Arc::new(ScriptPipe::new(64, vec![]));
+        let in2 = Arc::new(ScriptPipe::new(
+            64,
+            vec![MockStep::Bytes(wrong_cmd_same_id)],
+        ));
+        let client2 = GenCpClient::new(out2.clone(), in2.clone());
+        assert!(client2.transaction(&cmd, READMEM_ACK).is_err());
+        assert!(out2.flushes.load(Ordering::SeqCst) >= 1);
+        assert!(out2.resets.load(Ordering::SeqCst) >= 1);
+        assert!(in2.flushes.load(Ordering::SeqCst) >= 1);
+        assert!(in2.resets.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn continuous_unrelated_acks_hit_total_deadline() {
+        use crate::usbio::mock::{MockStep, ScriptPipe};
+        let other_ack = packets::encode_readmem_ack(GENCP_SUCCESS, 123, &[0xAA; 4]);
+        let mut steps = Vec::new();
+        for _ in 0..10_000 {
+            steps.push(MockStep::Bytes(other_ack.clone()));
+            steps.push(MockStep::Bytes(pending_ack_for(123, 60_000)));
+        }
+        let in_pipe = Arc::new(ScriptPipe::new(64, steps));
+        let out_pipe = Arc::new(ScriptPipe::new(64, vec![]));
+        let client = GenCpClient::new(out_pipe, in_pipe);
+        let cmd = packets::encode_readmem(0, 0x1000, 4);
+        let started = Instant::now();
+        let err = client
+            .transaction_with_id_budget(&cmd, READMEM_ACK, 0, Duration::from_millis(40))
+            .expect_err("must time out on unrelated acks");
+        assert!(matches!(err, GentlError::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn pending_ack_request_id_checked_before_extension() {
+        use crate::usbio::mock::{MockStep, ScriptPipe};
+        // Matching PENDING_ACK followed by matching ACK succeeds; a huge
+        // ttc from a mismatched PENDING_ACK does not stretch the round
+        // beyond the total deadline.
+        let mut pending_scd = [0u8; 4];
+        pending_scd[2..4].copy_from_slice(&20u16.to_le_bytes());
+        let pending_ok = packets::encode_ack(GENCP_SUCCESS, PENDING_ACK, 0, &pending_scd);
+        let ack_ok = packets::encode_readmem_ack(GENCP_SUCCESS, 0, &[9, 8]);
+        let in_pipe = Arc::new(ScriptPipe::new(
+            64,
+            vec![MockStep::Bytes(pending_ok), MockStep::Bytes(ack_ok)],
+        ));
+        let client = GenCpClient::new(Arc::new(ScriptPipe::new(64, vec![])), in_pipe);
+        let cmd = packets::encode_readmem(0, 0, 2);
+        let ack = client
+            .transaction(&cmd, READMEM_ACK)
+            .expect("pending then ack");
+        assert_eq!(&ack[CMD_OVERHEAD..], &[9, 8]);
     }
 }

@@ -221,6 +221,9 @@ pub struct RegisterSpace {
     /// special-cased on access.
     slots: Arc<Mutex<[u32; CUSTOM_SLOTS]>>,
     channel: Relay,
+    /// XML-mapped AcquisitionStart (address, command value) and AcquisitionStop address.
+    acq_start_reg: Option<(u32, u32)>,
+    acq_stop_reg: Option<u32>,
     ai_result: Arc<AtomicU32>,
     ai_score: Arc<AtomicU32>,
     pending_timeout_ms: Arc<AtomicU32>,
@@ -243,6 +246,8 @@ impl Clone for RegisterSpace {
             ccp: Arc::clone(&self.ccp),
             slots: Arc::clone(&self.slots),
             channel: self.channel.clone(),
+            acq_start_reg: self.acq_start_reg,
+            acq_stop_reg: self.acq_stop_reg,
             ai_result: Arc::clone(&self.ai_result),
             ai_score: Arc::clone(&self.ai_score),
             pending_timeout_ms: Arc::clone(&self.pending_timeout_ms),
@@ -266,6 +271,12 @@ impl RegisterSpace {
             .map(|b| b.register_endian())
             .unwrap_or(RegisterEndian::Big);
         let widths = RegisterWidths::from_xml(xml.blob());
+        let xml_text = std::str::from_utf8(xml.blob()).unwrap_or("");
+        let acq_start_reg = xml_command_reg(xml_text, "AcquisitionStart");
+        let acq_stop_reg = xml_command_reg(xml_text, "AcquisitionStop").map(|(a, _)| a);
+        if acq_start_reg.is_some() {
+            channel.set_acquisition_gating(true);
+        }
         Self {
             back,
             back_endian,
@@ -281,6 +292,8 @@ impl RegisterSpace {
             ccp: Arc::new(Mutex::new(CcpState::default())),
             slots: Arc::new(Mutex::new([0; CUSTOM_SLOTS])),
             channel,
+            acq_start_reg,
+            acq_stop_reg,
             ai_result: Arc::new(AtomicU32::new(0)),
             ai_score: Arc::new(AtomicU32::new(0)),
             pending_timeout_ms: Arc::new(AtomicU32::new(1000)),
@@ -633,10 +646,26 @@ impl RegisterSpace {
     }
 
     fn back_write_reg(&self, addr: u32, value: u32) -> Result<(), u16> {
-        self.back
+        let r = self
+            .back
             .lock()
             .map_err(|_| crate::GEV_STATUS_ERROR)?
-            .write_reg(addr, value)
+            .write_reg(addr, value);
+        if r.is_ok() {
+            self.note_acq_word(addr, value);
+        }
+        r
+    }
+
+    fn note_acq_word(&self, addr: u32, value: u32) {
+        if let Some((a, cv)) = self.acq_start_reg {
+            if a == addr && (value != 0 || value == cv) {
+                self.channel.set_acquisition_running(true);
+            }
+        }
+        if self.acq_stop_reg == Some(addr) {
+            self.channel.set_acquisition_running(false);
+        }
     }
 
     fn back_read_block(&self, addr: u32, count: u16) -> Result<Vec<u8>, u16> {
@@ -797,7 +826,11 @@ impl RegisterSpace {
             return self.channel.write_reg(off, value);
         }
         if addr >= CUSTOM_BASE && addr < CUSTOM_BASE + (CUSTOM_SLOTS as u32) * 4 {
-            return self.slot_write(((addr - CUSTOM_BASE) / 4) as usize, value);
+            let r = self.slot_write(((addr - CUSTOM_BASE) / 4) as usize, value);
+            if r.is_ok() {
+                self.note_acq_word(addr, value);
+            }
+            return r;
         }
         if addr >= XML_BASE_V && addr < self.xml.base() + self.xml.blob().len() as u32 {
             return Err(GEV_STATUS_INVALID_ADDRESS);
@@ -1112,8 +1145,10 @@ impl RegisterSpace {
         if addr >= CUSTOM_BASE && end <= CUSTOM_BASE + (CUSTOM_SLOTS as u32) * 4 {
             for (index, chunk) in data.chunks_exact(4).enumerate() {
                 let slot = ((addr - CUSTOM_BASE) / 4) as usize + index;
-                self.slot_write(slot, u32::from_be_bytes(chunk.try_into().expect("u32")))
+                let word = u32::from_be_bytes(chunk.try_into().expect("u32"));
+                self.slot_write(slot, word)
                     .map_err(|status| (status, (index * 4) as u32))?;
+                self.note_acq_word(addr + (index * 4) as u32, word);
             }
             return Ok(());
         }
@@ -1193,13 +1228,53 @@ impl RegisterSpace {
             .lock()
             .map_err(|_| (crate::GEV_STATUS_ERROR, 0))?
             .write_block(addr, payload)
-            .map_err(|status| (status, 0))
+            .map_err(|status| (status, 0))?;
+        for (i, chunk) in data.chunks_exact(4).enumerate() {
+            let v = u32::from_be_bytes(chunk.try_into().expect("u32"));
+            self.note_acq_word(addr + (i * 4) as u32, v);
+        }
+        Ok(())
     }
 
     /// Block write (`data.len()` bytes, a multiple of 4); Err is a GEV status code.
     pub fn write_block(&self, addr: u32, data: &[u8]) -> Result<(), u16> {
         self.write_block_progress(addr, data).map_err(|(status, _)| status)
     }
+}
+
+
+fn xml_feature_block<'a>(xml: &'a str, tag: &str, name: &str) -> Option<&'a str> {
+    let open = format!("<{tag} Name=\"{name}\"");
+    let start = xml.find(&open)?;
+    let close_tag = format!("</{tag}>");
+    let end = xml[start..].find(&close_tag)? + start + close_tag.len();
+    Some(&xml[start..end])
+}
+
+fn tag_inner<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let i = s.find(&open)? + open.len();
+    let close = format!("</{tag}>");
+    let j = s[i..].find(&close)? + i;
+    Some(s[i..j].trim())
+}
+
+fn parse_u32_str(s: &str) -> Option<u32> {
+    let t = s.trim();
+    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(h, 16).ok()
+    } else {
+        t.parse().ok()
+    }
+}
+
+fn xml_command_reg(xml: &str, name: &str) -> Option<(u32, u32)> {
+    let block = xml_feature_block(xml, "Command", name).or_else(|| xml_feature_block(xml, "Integer", name))?;
+    let pval = tag_inner(block, "pValue")?;
+    let cv = tag_inner(block, "CommandValue").and_then(parse_u32_str).unwrap_or(1);
+    let reg_blk = xml_feature_block(xml, "IntReg", pval).or_else(|| xml_feature_block(xml, "MaskedIntReg", pval))?;
+    let addr = tag_inner(reg_blk, "Address").and_then(parse_u32_str)?;
+    Some((addr, cv))
 }
 
 #[cfg(test)]

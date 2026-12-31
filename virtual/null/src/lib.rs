@@ -943,23 +943,32 @@ impl CameraBack for NullBack {
     }
 
     fn read_block(&mut self, addr: u32, len: u32) -> Result<Vec<u8>, u16> {
-        if addr == REG_PAYLOAD && (len == 4 || len == 8) {
+        if addr == REG_PAYLOAD && len == 8 {
             let payload = self.payload_size()?.to_le_bytes();
-            return Ok(payload[..len as usize].to_vec());
+            return Ok(payload.to_vec());
         }
-        if addr == REG_DEVICE_UPTIME && (len == 4 || len == 8) {
+        if addr == REG_DEVICE_UPTIME && len == 8 {
             let uptime = (self.epoch.elapsed().as_millis() as u64).to_le_bytes();
-            return Ok(uptime[..len as usize].to_vec());
+            return Ok(uptime.to_vec());
         }
-        if len == 4 {
-            return self.read_reg(addr).map(|v| v.to_le_bytes().to_vec());
+        let mut out = Vec::with_capacity(len as usize);
+        let mut pos = addr;
+        while out.len() < len as usize {
+            let word = self.read_reg(pos)?.to_le_bytes();
+            let n = (len as usize - out.len()).min(4);
+            out.extend_from_slice(&word[..n]);
+            pos = pos.checked_add(4).ok_or(0x8003u16)?;
         }
-        Ok(vec![0u8; len as usize])
+        Ok(out)
     }
 
     fn write_block(&mut self, addr: u32, data: &[u8]) -> Result<(), u16> {
-        if data.len() == 4 {
-            return self.write_reg(addr, u32::from_le_bytes(data[..4].try_into().expect("u32")));
+        if data.is_empty() || data.len() % 4 != 0 || addr % 4 != 0 {
+            return Err(0x8005);
+        }
+        for (i, chunk) in data.chunks_exact(4).enumerate() {
+            let v = u32::from_le_bytes(chunk.try_into().expect("4-byte chunk"));
+            self.write_reg(addr + (i * 4) as u32, v)?;
         }
         Ok(())
     }
@@ -1200,6 +1209,28 @@ mod tests {
 
     fn expected_pixel(x: u32, y: u32, w: u32, h: u32, block: u64) -> [u8; 2] {
         pattern_value(x, y, w, h, block).to_le_bytes()
+    }
+
+    #[test]
+    fn block_read_write_handles_multiple_words_and_alignment() {
+        let mut back = NullBack::new();
+        back.write_reg(REG_WIDTH, 640).unwrap();
+        back.write_reg(REG_HEIGHT, 480).unwrap();
+        let pair = back.read_block(REG_WIDTH, 8).unwrap();
+        assert_eq!(&pair[..4], &640u32.to_le_bytes());
+        assert_eq!(&pair[4..], &480u32.to_le_bytes());
+
+        let mut wr = Vec::new();
+        wr.extend_from_slice(&40u32.to_le_bytes());
+        wr.extend_from_slice(&24u32.to_le_bytes());
+        back.write_block(REG_OFFSET_X, &wr).unwrap();
+        assert_eq!(back.read_reg(REG_OFFSET_X).unwrap(), 40);
+        assert_eq!(back.read_reg(REG_OFFSET_Y).unwrap(), 24);
+        assert_eq!(back.read_block(REG_OFFSET_X, 8).unwrap(), wr);
+
+        assert_eq!(back.write_block(REG_WIDTH, &[1, 2, 3]), Err(0x8005));
+        assert_eq!(back.write_block(0x41001, &[1, 2, 3, 4]), Err(0x8005));
+        assert_eq!(back.read_block(REG_PAYLOAD, 8).unwrap().len(), 8);
     }
 
     #[test]

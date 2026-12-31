@@ -5,8 +5,9 @@
 //! completion, timeout cancel via AbortPipe+ResetPipe, RAW_IO contract)
 //! are unchanged.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gentl_core::{GentlError, GentlResult};
 use windows_sys::Win32::Devices::Usb::{
@@ -115,6 +116,11 @@ fn write_pipe(
     if ok == 0 {
         // ERROR_IO_PENDING (997) is the normal overlapped path.
         if last != 997 {
+            // Non-timeout failure may have stalled the pipe (UQ6): clear
+            // the STALL state best-effort before reporting the error.
+            unsafe {
+                let _ = WinUsb_ResetPipe(winusb, pipe);
+            }
             return Err(GentlError::Io(format!("WinUsb_WritePipe: {last}")));
         }
         if !ov.wait(timeout) {
@@ -137,7 +143,7 @@ fn write_pipe(
 /// Classic overlapped read into the caller's buffer; a timeout cancels
 /// the transfer (abort + reset, audit B11) before returning Timeout.
 /// Used for control/event pipes, whose callers abandon timed-out
-/// transactions; stream pipes keep the transfer outstanding instead.
+/// transactions.
 fn read_pipe_cancel_on_timeout(
     winusb: WINUSB_INTERFACE_HANDLE,
     pipe: u8,
@@ -161,6 +167,9 @@ fn read_pipe_cancel_on_timeout(
         return Ok(read); // completed inline (possible for 0-length)
     }
     if last != 997 {
+        unsafe {
+            let _ = WinUsb_ResetPipe(winusb, pipe);
+        }
         return Err(GentlError::Io(format!("WinUsb_ReadPipe: {last}")));
     }
     if !ov.wait(timeout) {
@@ -253,6 +262,22 @@ impl InterfaceSet {
     /// none of them and each interface needs its own CreateFile+WinUSB.
     /// Stream interfaces keep descriptor order (CR-123st: stream index =
     /// SIRM order).
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        control_out: Option<Arc<dyn UsbPipe>>,
+        control_in: Option<Arc<dyn UsbPipe>>,
+        event_in: Option<Arc<dyn UsbPipe>>,
+        stream_in: Vec<Arc<dyn UsbPipe>>,
+    ) -> Self {
+        Self {
+            owners: Vec::new(),
+            control_out,
+            control_in,
+            event_in,
+            stream_in,
+        }
+    }
+
     pub fn collect(owners: Vec<OpenedDevice>) -> GentlResult<Self> {
         if owners.is_empty() {
             return Err(GentlError::Io("device has no openable interface".into()));
@@ -281,7 +306,7 @@ impl InterfaceSet {
                             pipe: p.pipe_id,
                             mps: p.max_packet,
                             keep_pending: false,
-                            pending: std::sync::Mutex::new(None),
+                            stop: Mutex::new(None),
                         });
                         if p.is_in {
                             set.control_in.get_or_insert(pipe);
@@ -298,7 +323,7 @@ impl InterfaceSet {
                                 pipe: p.pipe_id,
                                 mps: p.max_packet,
                                 keep_pending: false,
-                                pending: std::sync::Mutex::new(None),
+                                stop: Mutex::new(None),
                             }));
                         }
                     }
@@ -306,17 +331,16 @@ impl InterfaceSet {
                 USB_PROTOCOL_STREAMING => {
                     for p in pipes {
                         if p.is_in {
-                            // Stream reads must keep a timed-out transfer
-                            // outstanding: aborting it (the control/event
-                            // policy) resets the endpoint and the device
-                            // sees EPIPE mid-write, killing a healthy stream
-                            // (same finding as the pre-port receiver).
+                            // Stream reads write directly into the caller's
+                            // buffer and never outlive read_bulk (stop/cap
+                            // triggers AbortPipe+ResetPipe before return),
+                            // avoiding a staging-buffer copy per piece.
                             set.stream_in.push(Arc::new(WinUsbPipe {
                                 handle: h,
                                 pipe: p.pipe_id,
                                 mps: p.max_packet,
                                 keep_pending: true,
-                                pending: std::sync::Mutex::new(None),
+                                stop: Mutex::new(None),
                             }));
                         }
                     }
@@ -344,30 +368,89 @@ struct WinUsbPipe {
     handle: WINUSB_INTERFACE_HANDLE,
     pipe: u8,
     mps: u16,
-    /// Stream pipes only: a read whose wait timed out stays outstanding
-    /// in WinUSB (the receiver's poll loop re-waits it), because aborting
-    /// it resets the endpoint (audit B11) and an endpoint reset shows up
-    /// on the device as EPIPE mid-write, killing an innocent stream
-    /// (vgige bring-up 2026-10-27 — the host pausing between frames is
-    /// normal, not an error). Control/event pipes cancel on timeout: the
-    /// GenCP client abandons timed-out transactions and moves on, so a
-    /// kept transfer would go stale against a differently-sized buffer.
+    /// `true` on the bulk streaming pipe: `read_bulk` writes straight into
+    /// the caller's buffer (no staging Vec + memcpy). `false` on
+    /// control/event pipes: classic cancel-on-timeout overlapped I/O.
     keep_pending: bool,
-    pending: std::sync::Mutex<Option<PendingRead>>,
+    /// Shared receiver stop flag (injected via `set_stop_flag`), checked
+    /// between short `WaitForSingleObject` segments so a blocking stream
+    /// read reacts to stop within ~30 ms.
+    stop: Mutex<Option<Arc<AtomicBool>>>,
 }
 
-/// An outstanding WinUSB read: the staging buffer is owned here because
-/// the driver writes into it until completion.
-///
-/// The OVERLAPPED lives in a Box on purpose: the kernel writes the
-/// completion status (and transferred length) back through the pointer
-/// supplied at submission time, so moving that structure after the call
-/// would leave `WinUsb_GetOverlappedResult` reading zeroed memory (the
-/// transferred length then always reads 0 while the data actually
-/// arrived — found 2026-11-23 on the U3V stream endpoint).
-struct PendingRead {
-    overlapped: Box<Overlapped>,
-    buf: Vec<u8>,
+/// Internal cap on one blocking stream `read_bulk` call. Sub-10 ms calls
+/// (the pre-acquisition `drain_stale` probe, run while Stream Enable is
+/// still 0) time out at their own timeout. Receiver polls pass
+/// `STREAM_POLL` (100 ms) and block for up to 7 s (5 s block budget + 2 s
+/// grace) before aborting, so normal inter-block pauses do not reset the
+/// endpoint every 100 ms (audit B11 / vgige bring-up 2026-10-27) while a
+/// hung transfer still cannot pin the caller's `buf` indefinitely.
+fn stream_wait_cap(timeout: Duration) -> Duration {
+    if timeout < Duration::from_millis(10) {
+        timeout.max(Duration::from_millis(1))
+    } else {
+        timeout.max(Duration::from_secs(7))
+    }
+}
+
+impl WinUsbPipe {
+    fn is_stopped(&self) -> bool {
+        self.stop
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().cloned())
+            .is_some_and(|s| s.load(Ordering::SeqCst))
+    }
+
+    /// Direct zero-copy stream read into `buf`. Lifetime invariant: this
+    /// never returns while the overlapped transfer into `buf` can still be
+    /// outstanding — every non-completed exit goes through
+    /// `cancel_pending` (AbortPipe + wait for completion + ResetPipe)
+    /// before returning, so `buf` never outlives the kernel write target.
+    fn read_stream_direct(&self, buf: &mut [u8], timeout: Duration) -> GentlResult<u32> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.is_stopped() {
+            return Err(GentlError::Timeout);
+        }
+        // Box-pinned like PendingRead was: the kernel writes completion
+        // status back through this address until completion/cancel.
+        let mut ov = Box::new(Overlapped::new()?);
+        let mut read: u32 = 0;
+        let ok = unsafe {
+            WinUsb_ReadPipe(
+                self.handle,
+                self.pipe,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut read,
+                ov.as_mut_ptr(),
+            )
+        };
+        let last: WIN32_ERROR = unsafe { GetLastError() };
+        if ok != 0 {
+            return Ok(read.min(buf.len() as u32));
+        }
+        if last != 997 {
+            return Err(GentlError::Io(format!("WinUsb_ReadPipe: {last}")));
+        }
+
+        let cap = stream_wait_cap(timeout);
+        let start = Instant::now();
+        loop {
+            if ov.wait(Duration::from_millis(30)) {
+                let n = ov
+                    .result(self.handle)
+                    .map_err(|e| GentlError::Io(format!("ReadPipe overlapped: {e}")))?;
+                return Ok(n.min(buf.len() as u32));
+            }
+            if self.is_stopped() || start.elapsed() >= cap {
+                cancel_pending(self.handle, self.pipe, ov.event());
+                return Err(GentlError::Timeout);
+            }
+        }
+    }
 }
 
 impl UsbPipe for WinUsbPipe {
@@ -378,77 +461,7 @@ impl UsbPipe for WinUsbPipe {
             // because the GenCP client abandons timed-out transactions.
             return read_pipe_cancel_on_timeout(self.handle, self.pipe, buf, timeout);
         }
-        // Stream path: a read whose wait timed out stays outstanding —
-        // aborting it resets the endpoint (audit B11) and an endpoint
-        // reset shows up on the device as EPIPE mid-write, killing an
-        // innocent stream (vgige bring-up 2026-10-27 — the host pausing
-        // between frames is normal, not an error). The receiver's poll
-        // loop re-waits; teardown cancels ([`UsbPipe::cancel_pending_read`]).
-        let mut pending = self
-            .pending
-            .lock()
-            .map_err(|_| GentlError::Io("pipe pending lock poisoned".into()))?;
-        if pending.is_none() {
-            let mut p = PendingRead {
-                overlapped: Box::new(Overlapped::new()?),
-                buf: vec![0u8; buf.len()],
-            };
-            let mut read: u32 = 0;
-            let ok = unsafe {
-                WinUsb_ReadPipe(
-                    self.handle,
-                    self.pipe,
-                    p.buf.as_mut_ptr(),
-                    p.buf.len() as u32,
-                    &mut read,
-                    p.overlapped.as_mut_ptr(),
-                )
-            };
-            let last: WIN32_ERROR = unsafe { GetLastError() };
-            if ok != 0 {
-                // Inline completion (only realistic for zero-length reads).
-                let n = read.min(buf.len() as u32);
-                buf[..n as usize].copy_from_slice(&p.buf[..n as usize]);
-                return Ok(n);
-            }
-            if last != 997 {
-                return Err(GentlError::Io(format!("WinUsb_ReadPipe: {last}")));
-            }
-            *pending = Some(p);
-        }
-        // Re-wait the outstanding transfer (possibly from a timed-out
-        // earlier call — its staging buffer and request length match the
-        // caller's window, which is stable across the poll loop).
-        let p = pending.as_mut().expect("pending read just ensured");
-        if !p.overlapped.wait(timeout) {
-            return Err(GentlError::Timeout); // transfer stays outstanding
-        }
-        let n = p
-            .overlapped
-            .result(self.handle)
-            .map_err(|e| GentlError::Io(format!("ReadPipe overlapped: {e}")))?;
-        let n = n.min(buf.len() as u32);
-        buf[..n as usize].copy_from_slice(&p.buf[..n as usize]);
-        *pending = None;
-        Ok(n)
-    }
-
-    fn cancel_pending_read(&self) {
-        let mut pending = match self.pending.lock() {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-        if let Some(p) = pending.take() {
-            unsafe {
-                let _ = WinUsb_AbortPipe(self.handle, self.pipe);
-                // The aborted read completes with ERROR_OPERATION_ABORTED;
-                // drain it so the pipe is quiescent before the reset.
-                let _ = WaitForSingleObject(p.overlapped.event(), 1000);
-                // Audit B11: AbortPipe leaves the pipe indeterminate;
-                // WinUSB requires a reset before reuse.
-                let _ = WinUsb_ResetPipe(self.handle, self.pipe);
-            }
-        }
+        self.read_stream_direct(buf, timeout)
     }
 
     fn write_bulk(&self, buf: &[u8], timeout: Duration) -> GentlResult<()> {
@@ -460,6 +473,18 @@ impl UsbPipe for WinUsbPipe {
         // (transaction failure → WinUsb_FlushPipe on the IN pipe).
         unsafe {
             let _ = WinUsb_FlushPipe(self.handle, self.pipe);
+        }
+    }
+
+    fn reset_pipe(&self) {
+        unsafe {
+            let _ = WinUsb_ResetPipe(self.handle, self.pipe);
+        }
+    }
+
+    fn set_stop_flag(&self, stop: Arc<AtomicBool>) {
+        if let Ok(mut guard) = self.stop.lock() {
+            *guard = Some(stop);
         }
     }
 
@@ -500,4 +525,26 @@ fn interface_pipes(
         });
     }
     Some((iface_desc, pipes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_wait_cap_bounds_probe_and_poll() {
+        assert_eq!(
+            stream_wait_cap(Duration::from_millis(1)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(stream_wait_cap(Duration::ZERO), Duration::from_millis(1));
+        assert_eq!(
+            stream_wait_cap(Duration::from_millis(100)),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            stream_wait_cap(Duration::from_secs(30)),
+            Duration::from_secs(30)
+        );
+    }
 }

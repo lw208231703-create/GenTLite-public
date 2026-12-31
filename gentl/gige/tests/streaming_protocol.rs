@@ -18,6 +18,7 @@ use gentl_gvcp::GvcpServer;
 use gentl_simulator::{SimCamera, SimConfig, StreamingProtocol};
 
 const MAC: [u8; 6] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+const DEVICE_ID: &str = "00:11:22:33:44:55";
 
 fn get_string(mut f: impl FnMut(*mut c_char, *mut usize) -> GCError) -> (GCError, String) {
     let mut buf = [0u8; 1024];
@@ -82,9 +83,15 @@ fn serve_and_open(
     let mut nd = 0u32;
     assert_eq!(IFGetNumDevices(iface, &mut nd), GC_ERR_SUCCESS);
     assert!(nd >= 1, "discovery found no device");
-    let (r, dev_id) = get_string(|s, sz| IFGetDeviceID(iface, 0, s, sz));
-    assert_eq!(r, GC_ERR_SUCCESS);
-    Some((server, tl, iface, dev_id))
+    // Per-NIC broadcast discovery can list other cameras on the network:
+    // pick our simulator by its MAC-derived ID, never by list position 0.
+    let found_id = (0..nd).find_map(|i| {
+        let (r, id) = get_string(|s, sz| IFGetDeviceID(iface, i, s, sz));
+        assert_eq!(r, GC_ERR_SUCCESS);
+        (id == DEVICE_ID).then_some(id)
+    });
+    assert!(found_id.is_some(), "simulator {DEVICE_ID} not among {nd} discovered devices");
+    Some((server, tl, iface, found_id.unwrap()))
 }
 
 #[test]

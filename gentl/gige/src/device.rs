@@ -4,11 +4,12 @@
 
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicBool;
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 
 use gentl_core::channel::ControlChannel;
+use gentl_core::diag::LogLevel;
 use gentl_core::{GentlError, GentlResult};
 use gentl_gvcp::registers;
 use gentl_gvcp::wire::GEV_STATUS_ACCESS_DENIED;
@@ -82,20 +83,7 @@ impl GevDevice {
         let period = Duration::from_millis(u64::from(timeout_ms / 3).clamp(50, 60_000));
 
         let client = Arc::new(Mutex::new(client));
-        let stop = Arc::new(AtomicBool::new(false));
-        let hb_client = client.clone();
-        let hb_stop = stop.clone();
-        let thread = std::thread::Builder::new()
-            .name(format!("gvcp-heartbeat-{}", entry.id))
-            .spawn(move || {
-                while !hb_stop.load(Ordering::Relaxed) {
-                    if let Ok(c) = hb_client.lock() {
-                        c.heartbeat();
-                    }
-                    std::thread::sleep(period);
-                }
-            })
-            .map_err(|e| GentlError::Io(format!("spawn heartbeat: {e}")))?;
+        let (hb_stop_tx, hb_stop_rx) = mpsc::channel::<()>();
 
         // GVCP Capability (0x0934): the test_data bit (print bit 6, mask
         // 0x02000000 — 1.2 §27.28 / 3.0 §36.29, MSB-first print numbering,
@@ -114,7 +102,7 @@ impl GevDevice {
         let packet_resend_supported =
             gvcp_capability & registers::GVCP_CAPABILITY_PACKET_RESEND != 0;
 
-        Ok(Arc::new(GevDevice {
+        let device = Arc::new(GevDevice {
             id: entry.id.clone(),
             discovery: entry.discovery.clone(),
             access,
@@ -123,12 +111,74 @@ impl GevDevice {
             packet_resend_supported,
             client,
             payload_reg: Mutex::new(None),
-            stop_heartbeat: stop,
-            heartbeat_thread: Mutex::new(Some(thread)),
+            hb_stop_tx: Mutex::new(Some(hb_stop_tx)),
+            heartbeat_thread: Mutex::new(None),
+            stopping: AtomicBool::new(false),
+            control_lost: AtomicBool::new(false),
+            live_streams: Mutex::new(Vec::new()),
             opened_streams: Mutex::new(HashSet::new()),
             events: crate::events::DeviceEvents::default(),
             parent: Arc::downgrade(iface),
-        }))
+        });
+
+        // Heartbeat (spec §10.5): reading CCP refreshes the primary channel's
+        // timer and simultaneously verifies control ownership. `recv_timeout`
+        // waits on the stop channel so close wakes the worker immediately.
+        let weak_dev: Weak<GevDevice> = Arc::downgrade(&device);
+        let thread = std::thread::Builder::new()
+            .name(format!("gvcp-heartbeat-{}", entry.id))
+            .spawn(move || {
+                use std::sync::atomic::Ordering;
+                let mut consecutive_errors = 0u32;
+                loop {
+                    match hb_stop_rx.recv_timeout(period) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                    let Some(dev) = weak_dev.upgrade() else { break };
+                    if dev.stopping.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let result = dev
+                        .client
+                        .lock()
+                        .ok()
+                        .map(|c| c.read_reg(registers::CCP));
+                    if dev.access != DeviceAccess::Monitor {
+                        match result {
+                            Some(Ok(ccp)) => {
+                                consecutive_errors = 0;
+                                if ccp
+                                    & (registers::CCP_EXCLUSIVE_ACCESS
+                                        | registers::CCP_CONTROL_ACCESS)
+                                    == 0
+                                {
+                                    dev.trigger_control_loss(&format!(
+                                        "CCP reads 0x{ccp:08X} (control/exclusive bits cleared)"
+                                    ));
+                                    break;
+                                }
+                            }
+                            _ => {
+                                consecutive_errors += 1;
+                                if consecutive_errors >= 3 {
+                                    dev.trigger_control_loss(
+                                        "3 consecutive CCP heartbeat reads failed",
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    drop(dev);
+                }
+            })
+            .map_err(|e| GentlError::Io(format!("spawn heartbeat: {e}")))?;
+        *device
+            .heartbeat_thread
+            .lock()
+            .map_err(|_| GentlError::Io("heartbeat lock poisoned".into()))? = Some(thread);
+        Ok(device)
     }
 
     fn acquire(client: &GvcpClient, access: DeviceAccess) -> GentlResult<()> {
@@ -146,7 +196,13 @@ impl GevDevice {
     /// Release the control channel: stop the heartbeat, then write CCP=0
     /// (best effort — a dead device must not block handle cleanup).
     pub fn close(&self) {
-        self.stop_heartbeat.store(true, Ordering::Relaxed);
+        use std::sync::atomic::Ordering;
+        self.stopping.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.hb_stop_tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(());
+            }
+        }
         if let Some(t) = self.heartbeat_thread.lock().ok().and_then(|mut g| g.take()) {
             let _ = t.join();
         }
@@ -158,6 +214,43 @@ impl GevDevice {
                 let _ = c.write_reg(registers::CCP, 0);
             }
         }
+    }
+
+    fn trigger_control_loss(&self, reason: &str) {
+        use std::sync::atomic::Ordering;
+        if self.stopping.load(Ordering::SeqCst)
+            || self.control_lost.swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        gentl_core::diag_log!(
+            LogLevel::Warn,
+            "gige-hb",
+            "device {} control ownership lost: {}",
+            self.id,
+            reason
+        );
+        if let Ok(mut live) = self.live_streams.lock() {
+            live.retain(|w| w.strong_count() > 0);
+            let streams: Vec<Arc<crate::stream::GevDataStream>> =
+                live.iter().filter_map(Weak::upgrade).collect();
+            drop(live);
+            for stream in streams {
+                stream.abort_for_control_loss();
+            }
+        }
+        self.events.abort_all();
+    }
+
+    /// Read a NUL-terminated bootstrap URL slot through `read_mem` (which
+    /// applies the §19 READMEM→READREG fallback on 0x8001 and preserves
+    /// `GevStatus` codes). `client.xml_url()` bypasses that fallback.
+    pub fn read_url_string(&self, addr: u32) -> GentlResult<String> {
+        let mut buf = [0u8; 512];
+        self.read_mem(u64::from(addr), &mut buf)?;
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8(buf[..end].to_vec())
+            .map_err(|_| GentlError::Io("XML URL is not UTF-8".into()))
     }
 
     /// Current `PayloadSize` feature value, resolved through the device XML
@@ -197,11 +290,8 @@ impl GevDevice {
             (size > gentl_gvcp::gvsp::GVSP_LEGACY_HEADERS_OVERHEAD).then_some(size)
         };
         let hints = (|| {
-            let url = {
-                let client = self.client.lock().ok()?;
-                client.xml_url().ok()?
-            };
-            if !url.starts_with("local:") && !url.starts_with("Local:") {
+            let url = self.read_url_string(registers::FIRST_URL).ok()?;
+            if !crate::payload::is_supported_xml_url(&url) {
                 return None;
             }
             let xml =
@@ -221,13 +311,10 @@ impl GevDevice {
         if let Some(reg) = cached {
             return reg;
         }
-        let url = {
-            let client = self.client.lock().ok()?;
-            client.xml_url().ok()?
-        };
+        let url = self.read_url_string(registers::FIRST_URL).ok()?;
         // Unsupported URL schemes are permanent for this device: cache the
         // absent feature instead of re-reading the First URL on every query.
-        if !url.starts_with("local:") && !url.starts_with("Local:") {
+        if !crate::payload::is_supported_xml_url(&url) {
             if let Ok(mut cache) = self.payload_reg.lock() {
                 *cache = Some(None);
             }
@@ -325,8 +412,7 @@ impl ControlChannel for GevDevice {
     }
 
     fn xml_url(&self) -> GentlResult<String> {
-        let client = self.client.lock().map_err(|_| GentlError::Io("client lock poisoned".into()))?;
-        client.xml_url()
+        self.read_url_string(registers::FIRST_URL)
     }
 }
 

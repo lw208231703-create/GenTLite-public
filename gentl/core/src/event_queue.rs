@@ -24,12 +24,18 @@ pub struct Entry {
 #[derive(Default)]
 struct QState {
     entries: VecDeque<Entry>,
+    /// Maximum queued entries (0 = unbounded).
+    capacity_limit: usize,
+    /// Entries evicted from a bounded queue to make room for newer ones.
+    dropped: u64,
     /// Abort requests not yet consumed by a waiter (EventKill semantics:
     /// the next `wait` call returns `Killed`, even if entries are pending).
     kills: u64,
     /// Number of events pushed since creation (`EVENT_NUM_FIRED`); not
-    /// affected by kills.
+    /// affected by kills or capacity eviction.
     fired: u64,
+    /// Receiver-fatal abort: all current and future waits return `Killed`.
+    fatal: bool,
     /// Set on unregister (`GCUnregisterEvent`): current and future waits
     /// return `Dead`.
     dead: bool,
@@ -66,6 +72,18 @@ impl EventQueue {
         }
     }
 
+    /// Bounded queue (capacity at least 1): pushing while full drops the
+    /// oldest queued entry. `EventQueue::new()` stays unbounded.
+    pub fn with_capacity_limit(cap: usize) -> Self {
+        Self {
+            inner: Mutex::new(QState {
+                capacity_limit: cap.max(1),
+                ..QState::default()
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
     /// Push one event. Signals without a registered event object are
     /// silently discarded (GenTL 1.6 §4.2); after unregister pushes drop.
     pub fn push(&self, entry: Entry) {
@@ -73,27 +91,37 @@ impl EventQueue {
         if q.dead {
             return;
         }
+        if q.capacity_limit > 0 && q.entries.len() >= q.capacity_limit {
+            q.entries.pop_front();
+            q.dropped += 1;
+        }
         q.entries.push_back(entry);
         q.fired += 1;
         self.cv.notify_all();
     }
 
-    /// Wait for one event, an abort, or the timeout. A consumed kill takes
-    /// priority over pending entries (spec §6.3.7.5: EventKill has higher
-    /// priority than delivering the next event).
+    /// Wait for one event, an abort, or the timeout. Unregister (`Dead`)
+    /// wins first, then fatal abort (`Killed`), then EventKill; a consumed
+    /// kill takes priority over pending entries (spec §6.3.7.5).
     pub fn wait(&self, timeout: Duration) -> WaitResult {
         let q = self.inner.lock().unwrap();
         if q.dead {
             return WaitResult::Dead;
         }
+        if q.fatal {
+            return WaitResult::Killed;
+        }
         let (mut q, _) = self
             .cv
             .wait_timeout_while(q, timeout, |q| {
-                !q.dead && q.kills == 0 && q.entries.is_empty()
+                !q.dead && !q.fatal && q.kills == 0 && q.entries.is_empty()
             })
             .unwrap();
         if q.dead {
             return WaitResult::Dead;
+        }
+        if q.fatal {
+            return WaitResult::Killed;
         }
         if q.kills > 0 {
             q.kills -= 1;
@@ -123,6 +151,23 @@ impl EventQueue {
 
     pub fn is_dead(&self) -> bool {
         self.inner.lock().unwrap().dead
+    }
+
+    /// Fatal transport/stream failure: wake all current and future waiters
+    /// with `Killed` without consuming EventKill counts (GenTL 1.6 §6.3.7).
+    pub fn abort_all(&self) {
+        let mut q = self.inner.lock().unwrap();
+        q.fatal = true;
+        q.entries.clear();
+        self.cv.notify_all();
+    }
+
+    pub fn is_fatal(&self) -> bool {
+        self.inner.lock().unwrap().fatal
+    }
+
+    pub fn num_dropped(&self) -> u64 {
+        self.inner.lock().unwrap().dropped
     }
 
     /// `EventFlush`: empty the event data queue.
@@ -169,8 +214,14 @@ mod tests {
     fn push_pop_order_and_fired() {
         let q = EventQueue::new();
         assert!(q.is_empty());
-        q.push(Entry { id: 1, payload: vec![1] });
-        q.push(Entry { id: 2, payload: vec![] });
+        q.push(Entry {
+            id: 1,
+            payload: vec![1],
+        });
+        q.push(Entry {
+            id: 2,
+            payload: vec![],
+        });
         assert_eq!(q.len(), 2);
         assert_eq!(q.fired(), 2);
         match q.wait(SHORT) {
@@ -188,7 +239,10 @@ mod tests {
     #[test]
     fn kill_priority_over_pending_entries() {
         let q = EventQueue::new();
-        q.push(Entry { id: 7, payload: vec![] });
+        q.push(Entry {
+            id: 7,
+            payload: vec![],
+        });
         q.kill_one();
         // Kill wins even though an entry is pending; entry stays queued.
         assert!(matches!(q.wait(Duration::ZERO), WaitResult::Killed));
@@ -225,7 +279,10 @@ mod tests {
         q.mark_dead();
         assert!(matches!(t.join().unwrap(), WaitResult::Dead));
         // New pushes are discarded, new waits return Dead immediately.
-        q.push(Entry { id: 2, payload: vec![] });
+        q.push(Entry {
+            id: 2,
+            payload: vec![],
+        });
         assert_eq!(q.len(), 0);
         assert!(matches!(q.wait(Duration::ZERO), WaitResult::Dead));
     }
@@ -234,7 +291,10 @@ mod tests {
     fn flush_retain_restore() {
         let q = EventQueue::new();
         for id in 1..=4 {
-            q.push(Entry { id, payload: vec![] });
+            q.push(Entry {
+                id,
+                payload: vec![],
+            });
         }
         q.retain(|e| e.id % 2 == 0);
         assert_eq!(q.len(), 2); // 2, 4
@@ -251,9 +311,74 @@ mod tests {
             WaitResult::Entry(e) => assert_eq!(e.id, 4),
             other => panic!("expected entry, got {:?}", as_str(&other)),
         }
-        q.push(Entry { id: 9, payload: vec![] });
+        q.push(Entry {
+            id: 9,
+            payload: vec![],
+        });
         q.flush();
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn bounded_queue_drops_oldest_and_counts() {
+        let q = EventQueue::with_capacity_limit(3);
+        for id in 1..=5 {
+            q.push(Entry {
+                id,
+                payload: vec![],
+            });
+        }
+        assert_eq!(q.len(), 3);
+        assert_eq!(q.fired(), 5);
+        assert_eq!(q.num_dropped(), 2);
+        for expected in [3, 4, 5] {
+            match q.wait(Duration::ZERO) {
+                WaitResult::Entry(e) => assert_eq!(e.id, expected),
+                other => panic!("expected entry, got {:?}", as_str(&other)),
+            }
+        }
+
+        let zero_cap = EventQueue::with_capacity_limit(0);
+        zero_cap.push(Entry {
+            id: 1,
+            payload: vec![],
+        });
+        zero_cap.push(Entry {
+            id: 2,
+            payload: vec![],
+        });
+        assert_eq!(zero_cap.len(), 1);
+        assert_eq!(zero_cap.num_dropped(), 1);
+    }
+
+    #[test]
+    fn abort_all_wakes_all_waiters_and_sticks_without_consuming_kills() {
+        let q = Arc::new(EventQueue::new());
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let q = q.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                q.wait(Duration::from_secs(10))
+            }));
+        }
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(30));
+        let start = std::time::Instant::now();
+        q.abort_all();
+        assert!(q.is_fatal());
+        for h in handles {
+            assert!(matches!(h.join().unwrap(), WaitResult::Killed));
+            assert!(start.elapsed() < Duration::from_millis(500));
+        }
+        q.kill_one();
+        assert!(matches!(q.wait(Duration::from_secs(1)), WaitResult::Killed));
+        assert!(matches!(q.wait(Duration::ZERO), WaitResult::Killed));
+        // Unregister (`Dead`) still has top priority over fatal abort.
+        q.mark_dead();
+        assert!(matches!(q.wait(Duration::ZERO), WaitResult::Dead));
     }
 
     fn as_str(r: &WaitResult) -> &'static str {

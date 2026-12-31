@@ -13,9 +13,7 @@
 /// U3V control-channel prefix: ASCII "U3VC" with `U` in the LSB (§4.1.3.1).
 pub const PREFIX_CONTROL: u32 = 0x4356_3355;
 /// U3V event-channel prefix: ASCII "U3VE" with `U` in the LSB (§4.1.3.1).
-// Event-channel codec: implemented and unit-tested, but no GenTL event
-// delivery consumes it yet (docs/00-governance/OPEN-QUESTIONS.md UQ7).
-#[allow(dead_code)]
+/// Consumed by the DEI pump (`device_events.rs`).
 pub const PREFIX_EVENT: u32 = 0x4556_3355;
 /// U3V uses no postfix (R-31c, §4.1.3.1).
 
@@ -33,7 +31,6 @@ pub const READMEM_STACKED_ACK: u16 = 0x0807;
 pub const WRITEMEM_STACKED_CMD: u16 = 0x0808;
 #[allow(dead_code)]
 pub const WRITEMEM_STACKED_ACK: u16 = 0x0809;
-#[allow(dead_code)] // DEI event channel follow-up (UQ7)
 pub const EVENT_CMD: u16 = 0x0C00;
 
 // CCD request flags (GenCP 1.3.1 §4.3.1). U3V supports only RequestAck;
@@ -259,16 +256,16 @@ pub fn decode_ack(
         return Err(AckError::BadPrefix);
     }
     let ccd = AckCcd::decode(&buf[PREFIX_LEN..]).ok_or(AckError::TooShort)?;
-    if ccd.command_id != expect_command {
-        return Err(AckError::UnexpectedCommand {
-            expected: expect_command,
-            got: ccd.command_id,
-        });
-    }
     if ccd.request_id != expect_request_id {
         return Err(AckError::RequestIdMismatch {
             expected: expect_request_id,
             got: ccd.request_id,
+        });
+    }
+    if ccd.command_id != expect_command {
+        return Err(AckError::UnexpectedCommand {
+            expected: expect_command,
+            got: ccd.command_id,
         });
     }
     Ok(ccd)
@@ -668,9 +665,8 @@ pub fn encode_image_trailer_extended(
     out
 }
 
-/// A decoded device event (§4.1.3.3.2): prefix U3VE + CCD(EVENT_CMD) +
-/// SCD { event_size u16, event_id u16, timestamp u64, data }.
-#[allow(dead_code)] // DEI event channel follow-up (UQ7)
+/// A decoded device event (§4.1.3.3.2 / GenCP §4.4.10): prefix U3VE +
+/// CCD(EVENT_CMD) + SCD { event_size u16, event_id u16, timestamp u64, data }.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventPacket {
     pub event_id: u16,
@@ -678,8 +674,13 @@ pub struct EventPacket {
     pub data: Vec<u8>,
 }
 
-/// Parse one event transfer. The SCD starts right after prefix + CCD.
-#[allow(dead_code)] // DEI event channel follow-up (UQ7)
+/// Parse one single event transfer, trimming USB transfer padding and any
+/// trailing bytes outside the declared lengths. The SCD starts right after
+/// prefix + CCD; CCD `length` is the SCD byte count (GenCP §4.3.2). When
+/// MultiEvent is active `event_size` bounds one event record *including*
+/// its 12-byte header (GenCP §4.4.10 Table 17); when `event_size == 0` the
+/// data size is deduced from CCD `length` alone. USB transfers may be
+/// padded up to MPS, so `data` is cropped to those declared bounds.
 pub fn decode_event(buf: &[u8]) -> Option<EventPacket> {
     if buf.len() < CMD_OVERHEAD + 12 {
         return None;
@@ -688,24 +689,33 @@ pub fn decode_event(buf: &[u8]) -> Option<EventPacket> {
     if prefix != PREFIX_EVENT {
         return None;
     }
-    let ccd = CommandCcd {
-        flags: u16::from_le_bytes([buf[4], buf[5]]),
-        command_id: u16::from_le_bytes([buf[6], buf[7]]),
-        length: u16::from_le_bytes([buf[8], buf[9]]),
-        request_id: u16::from_le_bytes([buf[10], buf[11]]),
-    };
+    let ccd = CommandCcd::decode(&buf[PREFIX_LEN..PREFIX_LEN + CCD_LEN])?;
     if ccd.command_id != EVENT_CMD {
         return None;
     }
-    let scd = &buf[CMD_OVERHEAD..];
+    let scd_len = usize::from(ccd.length).min(buf.len() - CMD_OVERHEAD);
+    if scd_len < 12 {
+        return None;
+    }
+    let scd = &buf[CMD_OVERHEAD..CMD_OVERHEAD + scd_len];
+    let event_size = usize::from(u16::from_le_bytes([scd[0], scd[1]]));
+    let record_len = if event_size == 0 {
+        scd_len
+    } else {
+        if event_size < 12 {
+            return None;
+        }
+        event_size.min(scd_len)
+    };
     Some(EventPacket {
         event_id: u16::from_le_bytes([scd[2], scd[3]]),
         timestamp: u64::from_le_bytes(scd[4..12].try_into().ok()?),
-        data: scd[12..].to_vec(),
+        data: scd[12..record_len].to_vec(),
     })
 }
 
-/// Encode one event transfer (§4.1.3.3.2): a single event has event_size=0.
+/// Encode one event transfer (§4.1.3.3.2, GenCP §4.4.10): non-MultiEvent
+/// single event (`event_size = 0`, SCD length carried in CCD `length`).
 pub fn encode_event(event: &EventPacket) -> Vec<u8> {
     let mut out = Vec::with_capacity(CMD_OVERHEAD + 12 + event.data.len());
     out.extend_from_slice(&PREFIX_EVENT.to_le_bytes());
@@ -748,7 +758,10 @@ mod tests {
         let mut transfer = [0u8; CMD_OVERHEAD + 4];
         transfer[CMD_OVERHEAD + 2..CMD_OVERHEAD + 4].copy_from_slice(&1500u16.to_le_bytes());
         assert_eq!(decode_pending_ack_timeout(&transfer), Some(1500));
-        assert_eq!(decode_pending_ack_timeout(&transfer[..CMD_OVERHEAD + 3]), None);
+        assert_eq!(
+            decode_pending_ack_timeout(&transfer[..CMD_OVERHEAD + 3]),
+            None
+        );
     }
 
     #[test]
@@ -919,6 +932,43 @@ mod tests {
         assert_eq!(ev.timestamp, 777);
         assert_eq!(ev.data, vec![0x5A; 4]);
         assert_eq!(decode_event(&encode_event(&ev)), Some(ev));
+    }
+
+    #[test]
+    fn event_decode_trims_mps_padding_and_respects_lengths() {
+        let ev = EventPacket {
+            event_id: 0x1234,
+            timestamp: 0x1122_3344_5566_7788,
+            data: vec![0xDE, 0xAD, 0xBE],
+        };
+        let clean = encode_event(&ev);
+        // Device pads the transfer to an MPS multiple with non-zero garbage
+        // (padding content is not zeroed on every device).
+        let mut padded = clean.clone();
+        padded.resize(1024, 0xFF);
+        assert_eq!(decode_event(&padded), Some(ev.clone()));
+
+        // event_size != 0 (MultiEvent enabled, single record): event_size
+        // includes the 12-byte header and bounds data even if CCD length or
+        // transfer buffer is larger (e.g. a following multi-event record).
+        let mut multi = clean.clone();
+        let record_size = (12 + ev.data.len()) as u16;
+        multi[CMD_OVERHEAD..CMD_OVERHEAD + 2].copy_from_slice(&record_size.to_le_bytes());
+        // Append a second event record and set CCD length to cover both.
+        multi.extend_from_slice(&clean[CMD_OVERHEAD..]);
+        multi[8..10].copy_from_slice(&(2 * (12 + ev.data.len()) as u16).to_le_bytes());
+        assert_eq!(decode_event(&multi), Some(ev.clone()));
+
+        // CCD length smaller than the actual buffer bounds data.
+        let mut short_ccd = clean.clone();
+        short_ccd[8..10].copy_from_slice(&(12 + 1u16).to_le_bytes());
+        short_ccd.resize(512, 0xEE);
+        assert_eq!(decode_event(&short_ccd).map(|e| e.data), Some(vec![0xDE]));
+
+        // event_size < 12 is malformed.
+        let mut bad = clean;
+        bad[CMD_OVERHEAD..CMD_OVERHEAD + 2].copy_from_slice(&8u16.to_le_bytes());
+        assert!(decode_event(&bad).is_none());
     }
 
     #[test]

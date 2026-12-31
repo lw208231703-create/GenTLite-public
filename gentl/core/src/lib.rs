@@ -7,6 +7,7 @@
 
 pub mod channel;
 pub mod chunk;
+pub mod diag;
 pub mod ds;
 pub mod error;
 pub mod event_queue;

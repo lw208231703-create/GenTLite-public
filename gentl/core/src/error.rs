@@ -66,8 +66,15 @@ impl GentlError {
             GentlError::OutOfMemory => GC_ERR_OUT_OF_MEMORY,
             GentlError::AccessDenied => GC_ERR_ACCESS_DENIED,
             GentlError::Busy => GC_ERR_BUSY,
-            // Device GEV status: generic IO error, text carries the code.
-            GentlError::GevStatus(_) => GC_ERR_IO,
+            // GigE Vision GVCP status codes -> GenTL return codes; text carries the raw status.
+            GentlError::GevStatus(s) => match *s {
+                0x8001 => GC_ERR_NOT_IMPLEMENTED,
+                0x8002 | 0x8005 => GC_ERR_INVALID_PARAMETER,
+                0x8003 => GC_ERR_INVALID_ADDRESS,
+                0x8004 | 0x8006 => GC_ERR_ACCESS_DENIED,
+                0x8007 => GC_ERR_BUSY,
+                _ => GC_ERR_IO,
+            },
         }
     }
 
@@ -114,4 +121,33 @@ impl From<std::io::Error> for GentlError {
 /// Record `err` as this thread's last error (for GCGetLastError).
 pub fn set_last_error(err: &GentlError) {
     set_error(err.code(), &err.message());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::*;
+
+    #[test]
+    fn gev_status_maps_to_gentl_codes() {
+        let cases = [
+            (0x8001, GC_ERR_NOT_IMPLEMENTED),
+            (0x8002, GC_ERR_INVALID_PARAMETER),
+            (0x8005, GC_ERR_INVALID_PARAMETER),
+            (0x8003, GC_ERR_INVALID_ADDRESS),
+            (0x8004, GC_ERR_ACCESS_DENIED),
+            (0x8006, GC_ERR_ACCESS_DENIED),
+            (0x8007, GC_ERR_BUSY),
+            (0x8000, GC_ERR_IO),
+            (0x8008, GC_ERR_IO),
+            (0xFFFF, GC_ERR_IO),
+        ];
+        for (status, expected) in cases {
+            assert_eq!(
+                GentlError::GevStatus(status).code(),
+                expected,
+                "0x{status:04X}"
+            );
+        }
+    }
 }

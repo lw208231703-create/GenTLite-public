@@ -565,8 +565,14 @@ fn read_block_alloc(
         if request > scratch.len() {
             scratch.resize(request, 0);
         }
-        let (n, terminated) =
-            match read_piece_exact(pipe, &mut scratch[..request], size as usize, mps, stop) {
+        let (n, terminated) = match read_piece_exact(
+            pipe,
+            &mut scratch[..request],
+            size as usize,
+            mps,
+            stop,
+            true,
+        ) {
             Ok((n, terminated)) => (n as usize, terminated),
             Err(ReadAbort::Stop) => {
                 return Err(U3vError::Transport("stream timed out during payload".into()).into())

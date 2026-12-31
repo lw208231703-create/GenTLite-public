@@ -83,9 +83,8 @@ impl Drop for LibUsbDevice {
 ///
 /// Interfaces are claimed at collect time (descriptor order kept for the
 /// stream endpoints, CR-123st: stream index = SIRM order). The event
-/// interface is claimed too — GenTL event delivery over the DEI is a
-/// follow-up (docs/00-governance/OPEN-QUESTIONS.md UQ7), but claiming keeps the
-/// endpoint owned by this producer instead of racing a later claim.
+/// interface is claimed too so the DEI pump (`device_events.rs`) owns the
+/// endpoint for GenTL `EVENT_REMOTE_DEVICE` delivery.
 pub struct InterfaceSet {
     device: Arc<LibUsbDevice>,
     pub control_out: Option<Arc<dyn UsbPipe>>,
@@ -211,6 +210,10 @@ impl UsbPipe for LibUsbPipe {
         // failure mode on Linux is an endpoint halt, whose recovery is
         // clear_halt (libusb's equivalent of the ENDPOINT_HALT
         // re-synchronization, §4.1.4.1.2).
+        let _ = self.device.handle.clear_halt(self.endpoint);
+    }
+
+    fn reset_pipe(&self) {
         let _ = self.device.handle.clear_halt(self.endpoint);
     }
 

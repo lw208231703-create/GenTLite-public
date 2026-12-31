@@ -11,6 +11,6 @@ pub mod registers;
 pub mod server;
 pub mod wire;
 
-pub use client::GvcpClient;
+pub use client::{GvcpClient, PacketResendSender};
 pub use server::{DeviceHandler, GvcpServer};
 pub use wire::*;

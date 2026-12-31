@@ -134,6 +134,7 @@ impl GvcpServer {
     pub fn start_bound<H: DeviceHandler>(bind_ip: Ipv4Addr, port: u16, handler: H) -> GentlResult<Self> {
         let socket = UdpSocket::bind((bind_ip, port))
             .map_err(|e| GentlError::Io(format!("bind {bind_ip}:{port}: {e}")))?;
+        let _ = socket.set_broadcast(true);
         socket
             .set_read_timeout(Some(Duration::from_millis(100)))
             .map_err(GentlError::from)?;

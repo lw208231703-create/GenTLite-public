@@ -45,7 +45,8 @@ def main() -> int:
         planar = any(h in short for h in PLANAR_HINTS)
         entries.append((short, value, bits, planar))
 
-    entries.sort(key=lambda e: e[1])
+    # Ascending PFNC order allows binary search in pixfmt.rs.
+    entries.sort(key=lambda e: (e[1], e[0]))
     lines = [
         "//! GENERATED FILE — do not edit by hand.",
         "//! Source: `gentl/include/PFNC.h`, extracted by `scripts/generate_pixfmt.py`.",

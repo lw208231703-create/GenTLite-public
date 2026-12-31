@@ -214,6 +214,16 @@
 - **临时处理**：注释标 Q16；M3 实现 PACKETRESEND 时一并做协商。sim 侧
   fire_test_packet / do_not_fragment 也未实现（写入被 scps_packet_size 掩盖，
   无 test packet 行为）。
+- **2026-12-31 更新（代码已修复并测试覆盖，自动协商真机回归待做）**：
+  二分选定 `Some(sz)` 后写回 `scps_make(sz)`（无 FIRE）并读回取整值、排空测试包；
+  普通写被拒回退一次 fire+DF 写并排空。自动回退候选（XML max/current/factory）
+  经 `clamp_auto_packet_size` 钳到 NIC MTU−28B（`sys::nic_ipv4_mtu`，失败按
+  1500，下限 576B），避免 MTU=1500 网络回退 8000B 引发 IP 分片（Q35 类风险）；
+  env `GENTLITE_GEV_PACKET_SIZE` 显式覆盖不强制钳制（超 NIC MTU 打 Warn）。
+  通道 `x>0` 复用通道 0 `xml_packet_size_max` 做 `test_packet_search_allowed`
+  与回退提示，避免 legacy fire 敏感固件在从通道触发测试包。测试：
+  `open_channel_writes_back_best_negotiated_scps`、
+  `clamp_auto_packet_size_respects_mtu_and_floor`（`gentl/gige/src/stream.rs`）。
 
 ## Q17. STREAM_INFO_PAYLOAD_SIZE 的 GEV 语义：用"最近一帧的期望值"
 - **涉及**：gentl-gige lib.rs DSGetInfo（cmd 7/9）
@@ -265,6 +275,21 @@
   设备未声明 PACKETRESEND 能力或 `GENTLITE_GEV_RESEND=0` 时保持 M2 行为
   （trailer 有缺口即弃）。IS_INCOMPLETE 仍只在 KILL 停止时产生（不交付半帧）
 - ~~临时处理~~：M2 的"丢弃"实现已被上述取代；接收统计保留所有 dropped 计数
+- **2026-12-31 补充（PACKETRESEND 与 GVSP 丢包边界，代码已修复并测试覆盖）**：
+  ① 1.2 legacy PACKETRESEND 线格式修正为 12B（1.2 §14.7.1 Figure 14-13，
+  `channel u16 + block_id u16 + u8+first u24 + u8+last u24`），客户端按
+  `extended_ids` 选 12B（无 EI）或 20B（flag `0x10`），重组器按 `spec_major>=3`
+  初值并以每个合法 leader 的 `extended_id` 更新，`GvcpServer` 解码同支持 12B；
+  ② 重传改用独立 `PacketResendSender`（独立 UDP socket），不再抢
+  `Mutex<GvcpClient>` 控制锁（CR-198ca/CR-201cd fire-and-forget）；③ `0x8010`
+  NOT_YET_AVAILABLE / `0x8014` TEMPORARILY_UNAVAILABLE 延后 20ms 重试、不闭合
+  gap，`0x800C/0x8011/0x8012` 仍按不可恢复；④ 异块 payload/trailer 计
+  `foreign_block_packets` 忽略，不再污染当前块或误 abort；⑤ resend 关闭仍有
+  未补 gaps 不再交付完整帧（丢弃回输入池计 `frames_dropped_incomplete`）；
+  ⑥ 每轮先跑到期 resend tick 再喂当前数据报，避免被下一帧 leader 抢槽位。
+  集成测试 `gentl/gige/tests/resend_legacy.rs::legacy_12_packet_resend_recovers_and_uses_legacy_wire_form`
+  验证 1.2 丢包恢复且线上为 `EI=0` 12B（因模拟器自动流 1ms 块间隔+单槽缓存限制，
+  该用例用受控节奏自建 legacy 发送器）；真机多包/连丢恢复仍待真机回归。
 
 ## Q21. SCPS0 读回为 0 / 非法小时的 producer 与 sim 回退值（1500 MTU 假设）
 - **涉及**：gentl-gige stream.rs（`GevDataStream::open`）、gentl-simulator
@@ -279,6 +304,9 @@
   M3 协商实现后此回退只剩"设备出厂默认非法"的防御路径，届时是否保留待 review。
 - **临时处理**：按上述回退实现；gvsp_receiver 若 stride 为 0 仍可按首包推断
   （双来源兼容，见 gvsp_receiver.rs Block::stride 注释）。
+- **2026-12-31 补充**：XML 自动回退候选已统一钳到本机 NIC MTU−28B（见 Q16
+  更新，`clamp_auto_packet_size`），消除 MTU=1500 下回退 8000B 的 IP 分片风险；
+  jumbo/非默认 MTU 最优值仍可用 `GENTLITE_GEV_PACKET_SIZE` 显式指定。
 
 ## Q22. 未知像素格式帧：截尾检测丧失 + BUFFER_INFO_SIZE_FILLED=0
 - **涉及**：gentl-gige gvsp_receiver.rs（on_leader/on_trailer）、gentl-core
@@ -303,6 +331,13 @@
   全部 273 个格式精确成立；U3V 侧未知格式不再丢弃（leader 推不出尺寸时
   回退 SIRM SI Required Payload Size，§5.4.1.3）。仅剩真·未知值
   （CUSTOM/未分配）走 GigE=trailer 判定 / U3V=SIRM 尺寸 的降级路径。
+- **2026-12-31 补充**：半帧 `abort_frame(token, true)`（KILL / 2s stop grace /
+  U3V fatal 半帧）现填真实 `SIZE_FILLED`（`frame_progress` 累计已写字节）并保留
+  帧头 `meta`（Width/Height/PixelFormat/Timestamp/Offset 可查，chunk 区清 None），
+  测试 `abort_frame_incomplete_uses_frame_progress_and_meta`（`ds.rs`）；新增
+  `FrameMeta::delivered_payload_bytes()` 按交付行数计字节，U3V 可变帧高 chunk
+  偏移与 GVSP extended chunk `image_bytes` 均已改用交付行数。`BUFFER_INFO_DATA_LARGER_THAN_BUFFER`
+  在 GigE/U3V 两家均改读真实字段。
 
 ## Q23. sim emitter 的填充图案仅对 Mono8/Mono16 像素级精确
 - **涉及**：gentl-simulator emitter.rs（`fill_pattern`/`StreamParams::bytes_per_pixel`）
@@ -408,25 +443,61 @@ Basler 等其它 consumer 同样受益。
   standard"（Table 4-6）
 - **决策**：Exclusive 暂按 Control 处理（打开后不附加排他语义），代码注释标注。
 
-### UQ6. 控制通道超时后的重新同步未实现
+### UQ6. 控制通道超时后的重新同步（双端点 reset 已落地；EP0 SET ENDPOINT_HALT 裁定不做；拔线恢复 open）
 - **涉及**：control.rs `transaction` 错误路径
 - **规范出处**：§4.1.4.1.2（ENDPOINT_HALT set/clear 重同步）、§4.1.4.1.1
-- **现状**：失败事务后仅 WinUsb_FlushPipe(IN) 清残留应答；不做 ENDPOINT_HALT
-  序列（WinUSB 无直接 Set/ClearFeature 封装，需经 control transfer）。持续失步
-  的设备会干净报错而非恢复。
+- **原现状（已更新）**：早期版本失败事务后仅 WinUsb_FlushPipe(IN) 清残留应答，
+  不做 ENDPOINT_HALT 序列（2026-12-31 前的记录）。
+- **2026-12-31 闭环与裁定（已通过单元/模拟器集成测试与全工作区回归；拔线物理恢复与
+  真机失速恢复待真机回归）**：
+  - **双端点恢复已落地**：控制事务失败对 OUT 与 IN 两个控制管同时 `flush` +
+    `reset_pipe`（新增 `UsbPipe::reset_pipe`：Linux 实现 `clear_halt`，Windows
+    实现 `WinUsb_ResetPipe`）；Windows 控制管非超时 Win32 错误返回前也 best-effort
+    调 `WinUsb_ResetPipe`（`control.rs`、`usbio/mod.rs`、`usbio/winusb.rs`、
+    `usbio/libusb.rs`）。
+  - **应答配对与超时**：先比 CCD 原始 `request_id` 再处理 ACK/PENDING_ACK，不匹配
+    的直接忽略；PENDING_ACK 的 `ttc` 只对匹配 `request_id` 生效；去掉原 PENDING_ACK
+    8 轮硬上限，改由总 deadline `MAX_CMD_TIMEOUT=5s` 约束（单次 IN 读超时按剩余
+    预算截断）。测试：`unrelated_ack_ids_and_pending_acks_are_ignored`、
+    `pending_ack_request_id_checked_before_extension`（`control.rs`）。
+  - **规范偏差裁定（§4.1.4.1.2，不执行 EP0 SET ENDPOINT_HALT 人为 stall）**：不做通过
+    EP0 主动 `SET_FEATURE(ENDPOINT_HALT)` 制造软件 stall 再 clear 的双端点序列。
+    依据：xHCI 上人为 software stall 有已知兼容风险（NI 内核驱动在 xHCI 上亦设
+    `stalling_disabled` 禁用该行为）；以双端点 `clear_halt`/`reset_pipe` + 超时
+    `AbortPipe`+等待完成+`ResetPipe` 作为替代恢复序列。此处直接记录裁定，不另分配 Q 编号。
+  - **仍 open**：USB 物理拔插后的自动热插拔重开恢复仍未实现，拔线物理恢复未闭环。
+- 相关补充（2026-12-31）：DEI 泵非 Timeout 错误亦做 `flush`+`reset_pipe` 与递增退避
+  （上限 200ms），连续错误达阈值后 `mark_dead()` 所有模块队列并退出线程（见 UQ7）。
 
-### UQ7. DEI 事件通道未接 GenTL 事件投递
-- **涉及**：stream/device 事件路径；packets.rs 事件编解码（已实现+测试）
+### UQ7. DEI 事件通道投递（已实现；2026-12-31 更新边界与生命周期）
+- **涉及**：`device_events.rs`、`packets.rs`、`lib.rs` 事件路径
 - **规范出处**：§4.1.4.2（EIRM、Event Enable）、R-28ch（host MUST 使能 DEI）、
+  GenCP §4.4.10（`event_size` 与 CCD `length`）、GenTL 1.6 §6.4.6.3（`EVENT_DATA_VALUE`）、
   §6.3.7（GenTL 事件）
-- **现状**：codec 完整（U3VE prefix + EVENT_CMD SCD），但 Event Enable 保持 0、
-  无事件读取线程、EVENT_FEATURE_INVALIDATE/Event Port 投递未实现。R-28ch 是
-  对"控制设备的宿主软件"的强制，与 GenTL 事件对象模型（gentl-core 事件队列
-  目前只服务 DS 的 EVENT_NEW_BUFFER）接好后再开。
+- **历史状态（作废）**：早期"Event Enable 保持 0、未接投递"仅指 2026-11-23 之前。
 - **后续（2026-11-23 实现，2026-11-26 对账确认）**：EIRM/DEI 事件泵已接线，
   `GCRegisterEvent(EVENT_REMOTE_DEVICE)` 注册后 EventGetData/EventGetDataInfo/
   EventFlush/EventKill 与注销后失效语义均有集成测试（GigE 与 U3V 双 producer）；
   UQ7 的"未接投递"描述作废。
+- **2026-12-31 最新行为与边界（已通过单元/集成测试与全工作区回归）**：
+  - `decode_event` 按 CCD `length` 与 SCD `event_size`（非 MultiEvent 时
+    `event_size=0` 由 CCD `length` 定长；MultiEvent 非 0 时含 12B 记录头）精确裁剪
+    并剔除 MPS 尾部 padding；`encode_event` 输出 `event_size=0` 非 MultiEvent 格式
+    且 decode→encode 幂等。**一包多 MultiEvent 拆分投递仍不支持**。
+  - `EVENT_DATA_VALUE`（§6.4.6.3 + U3V 1.2 event port 地址 0 从 CCD 后 SCD 起）返回
+    精确裁剪后的 SCD 字节（含 12B SCD 头，不含 12B U3VE 信封与尾部 padding）；
+    `EventGetData` 保持完整 U3VE 包字节布局不变。
+  - `EventGetInfo` 的 `EVENT_SIZE_MAX`/`EVENT_INFO_DATA_SIZE_MAX` 返回实际申请的事件
+    缓冲大小（按 EIRM `MAX_EVENT_TRANSFER_LENGTH` MPS 对齐，读失败回退 4096 对齐值），
+    不再硬编码 64KiB。
+  - 远程设备事件队列容量上限 1024（满丢最旧，`EventQueue::with_capacity_limit(1024)`，
+    GigE `EVENT_REMOTE_DEVICE` 同样适用；`EVENT_NEW_BUFFER` 队列保持无界不丢事件）。
+  - 最后一个模块 `GCUnregisterEvent` 注销时写 `EI_CONTROL=0` 并停 DEI 泵线程，重新
+    注册写 `EI_CONTROL=1` 重启泵；泵循环 `Timeout` 立即重读不额外 sleep；fatal 路径
+    对所有队列 `abort_all()` 唤醒全部阻塞等待者。
+  - 测试：`abi_dei_register_info_and_event_data_value`（`u3v/src/lib.rs`）、
+    `register_unregister_stops_and_restarts_pump`（`device_events.rs`）、
+    `abi_part_info_stacked_buffer_info_and_event_handle_errors`（两家 `lib.rs`）。
 
 ### UQ8. GenDC payload 模式未实现
 - **涉及**：stream.rs `start()`
@@ -605,6 +676,20 @@ Basler 等其它 consumer 同样受益。
   回归 106 全绿。附带发现：该相机 Size 写入会复位 Offset（写序：先 Size
   后 Offset；恢复时先 Offset 清零再 Size）。完整档（overlapped 读池）
   仍挂 docs/00-governance/PENDING.md R1 按触发条件执行
+- **2026-12-31 补充（缓冲复用与 WinUSB 直写，待真机吞吐回归）**：`scratch`/`leader`/
+  `trailer` 改为外层分配一次循环复用；payload 对齐快路径经 `with_target_window`
+  直读进 consumer buffer（`direct_write_multi_piece_matches_pixels_and_size_filled`），
+  非对齐尾窗/超容量/`short_seen` 排空走复用 `scratch`（容量外触发
+  `DATA_LARGER_THAN_BUFFER=1` 且 `IS_INCOMPLETE=1`，测试 `too_small_head_buffer_drained_then_next_large_buffer_ok`）；
+  非支持 payload_type 改 MPS 对齐 `read_piece_exact`/`read_piece_capped` 排空；
+  leader 错帧有界 resync（≤64 候选 piece 或 16MiB，1s 内重复 resync 判 Desync，测试
+  `leader_resync_recovers_and_enforces_caps_and_io_errors`）。WinUSB 流管去掉
+  `PendingRead` staging 改 `read_stream_direct` 直读调用者 `buf`（30ms 分段等待查 stop，
+  退出前必 `AbortPipe`+等完成+`ResetPipe`）。**2026-12-31 实 USB 验证**：对开发板
+  U3V 虚拟相机（`1209:7D01:NULL-0001`，WinUSB 绑定）经 `grab_u3v` 抓 2000/2000 帧
+  全部完整非零（每帧 2,621,440B），并连续做 10 轮 Start/Stop 共 500 帧全部无
+  incomplete、`SIZE_FILLED` 精确。物理海康相机高吞吐与完整多 URB 异步预投递池
+  （libusb async 池）仍 open。
 
 ## Q29. Streaming Configuration 写保留值（streaming_protocol = 2-3）的设备行为
 - **涉及**：gentl-simulator regmap（§36.38 写语义）
@@ -808,6 +893,11 @@ Basler 等其它 consumer 同样受益。
   本机用固定包长验收；**建议报厂家修复 fire_test_packet 路径**
 - **验收记录**：1000/1000 帧完整（1280x1024 Mono8，1.2 式 8 字节头，
   EI=0 legacy 布局经真机三重确认 = Q34 实现），~38fps
+- **2026-12-31 补充（producer 侧防护增强）**：§11.7 二分成功后的最优 SCPS 写回
+  （无 FIRE）与回退候选 NIC MTU−28B 钳制已落地；legacy fire 保护保留且扩展到
+  通道 `x>0` 复用通道 0 `xml_packet_size_max` 判定（见 Q16 更新）。相机固件 fire
+  挂死/写小 SCPS 杀出流本身仍是固件缺陷，不宣称已治愈，自动协商路径在 LeadingOE
+  真机上仍待回归。
 
 ## Q34 补充（2026-10-19 真机第三重确认）
 真机 leader 逐字节：`status=0 block=1 fmt=1 | reserved=0 pt=1 | ts | pf=0x01080001

@@ -115,34 +115,99 @@ pub(crate) fn desired_stream_channels(default: u32) -> u32 {
 /// address, plus explicit extra targets. Replies are de-duplicated by
 /// device MAC (no subnet filter: the aggregate interface spans subnets).
 pub fn discover_all(nics: &[NicInfo], timeout: Duration) -> GentlResult<Vec<DiscoveryInfo>> {
-    let mut found: Vec<DiscoveryInfo> = Vec::new();
-    let mut merge = |list: Vec<DiscoveryInfo>| {
-        for d in list {
-            if found.iter().any(|f| f.mac == d.mac) {
-                continue;
-            }
-            found.push(d);
+    let extra = extra_targets();
+    // One scoped thread per NIC (bound to that NIC's IPv4) plus one thread
+    // for explicit unicast extra targets: total wall time stays ~timeout
+    // instead of N * timeout. Broadcasts go out on each NIC's own route.
+    let batches: Vec<Vec<DiscoveryInfo>> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for nic in nics {
+            let local_ip = nic.ipv4;
+            let targets = broadcast_targets(nic);
+            handles.push(scope.spawn(move || {
+                gentl_gvcp::client::discover_from(local_ip, &targets, timeout).unwrap_or_default()
+            }));
         }
-    };
+        if !extra.is_empty() {
+            handles.push(scope.spawn(move || {
+                gentl_gvcp::client::discover_from(Ipv4Addr::UNSPECIFIED, &extra, timeout)
+                    .unwrap_or_default()
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    Ok(merge_discoveries(batches, nics))
+}
 
-    let mut targets: Vec<(Ipv4Addr, u16)> = Vec::new();
-    for nic in nics {
-        targets.extend(broadcast_targets(nic));
-    }
-    targets.extend(extra_targets());
-    // De-duplicate targets (global address repeats per NIC).
-    targets.sort();
-    targets.dedup();
+fn on_local_subnet(d: &DiscoveryInfo, nics: &[NicInfo]) -> bool {
+    nics.iter().any(|nic| {
+        let mask = u32::from(nic.subnet_mask);
+        (d.current_ip & mask) == (u32::from(nic.ipv4) & mask)
+    })
+}
 
-    if !targets.is_empty() {
-        merge(gentl_gvcp::client::discover(&targets, timeout)?);
+/// De-duplicate by device MAC: when a device answers on several interfaces
+/// (or via both directed broadcast and a unicast extra target), prefer the
+/// entry whose `current_ip` shares a subnet with a local NIC; otherwise keep
+/// the first reply.
+fn merge_discoveries(
+    batches: impl IntoIterator<Item = Vec<DiscoveryInfo>>,
+    nics: &[NicInfo],
+) -> Vec<DiscoveryInfo> {
+    let mut found: Vec<DiscoveryInfo> = Vec::new();
+    for list in batches {
+        for d in list {
+            if let Some(pos) = found.iter().position(|f| f.mac == d.mac) {
+                if !on_local_subnet(&found[pos], nics) && on_local_subnet(&d, nics) {
+                    found[pos] = d;
+                }
+            } else {
+                found.push(d);
+            }
+        }
     }
-    Ok(found)
+    found
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_mac_prefers_nic_local_subnet() {
+        let nic = NicInfo {
+            ipv4: Ipv4Addr::new(192, 168, 1, 10),
+            subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
+        };
+        let base = DiscoveryInfo {
+            spec_version_major: 2,
+            spec_version_minor: 0,
+            device_mode: 0,
+            mac: [1, 2, 3, 4, 5, 6],
+            ip_config_options: 0,
+            ip_config_current: 0,
+            current_ip: u32::from(Ipv4Addr::new(10, 0, 0, 5)),
+            current_subnet_mask: 0,
+            default_gateway: 0,
+            manufacturer_name: String::new(),
+            model_name: String::new(),
+            device_version: String::new(),
+            manufacturer_info: String::new(),
+            serial_number: String::new(),
+            user_defined_name: String::new(),
+        };
+        let mut local = base.clone();
+        local.current_ip = u32::from(Ipv4Addr::new(192, 168, 1, 99));
+        let merged = merge_discoveries(
+            vec![vec![base.clone()], vec![local.clone()], vec![base]],
+            &[nic],
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].current_ip, local.current_ip);
+    }
 
     #[test]
     fn device_id_format() {

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use gentl_core::ds::{DsCore, FrameError, FrameMeta, FrameSink, FrameTarget};
 use gentl_core::error::{GentlError, GentlResult};
@@ -18,10 +19,10 @@ use gentl_core::types::EventType;
 use crate::control::GenCpClient;
 use crate::cti::{DeviceAccess, U3vDevice};
 use crate::packets::{
-    self, decode_image_leader, decode_image_trailer, sirm, LeaderError, TrailerError,
+    self, decode_image_leader, decode_image_trailer, sirm, ImageLeader, LeaderError, TrailerError,
     IMAGE_LEADER_LEN, IMAGE_TRAILER_LEN,
 };
-use crate::usbio::{self, poll_read, ReadAbort, UsbPipe};
+use crate::usbio::{self, ReadAbort, UsbPipe};
 
 /// Live U3V bulk-IN receiver threads (test/diagnostic hook).
 static ACTIVE_RX_THREADS: AtomicUsize = AtomicUsize::new(0);
@@ -106,8 +107,7 @@ impl SirmInfo {
     /// Reject it explicitly instead of truncating (review 2026-11-26).
     pub fn alignment(&self) -> Option<u64> {
         let exponent = self.si_info >> 24;
-        1u64
-            .checked_shl(exponent)
+        1u64.checked_shl(exponent)
             .filter(|alignment| *alignment <= u64::from(u32::MAX))
     }
 
@@ -137,6 +137,9 @@ pub struct ReceiverStats {
     pub blocks_dropped_error: u64,
     pub blocks_lost: u64,
     pub payload_bytes: u64,
+    /// Times a malformed leader sequence was resynchronized back to a
+    /// valid `U3VL` image leader at a transfer piece boundary.
+    pub resyncs: u64,
 }
 
 /// Data stream module behind DS_HANDLE.
@@ -391,6 +394,7 @@ impl U3vDataStream {
         *self.geometry.lock().expect("geometry lock") = Some(geometry);
         self.stop_receiver.store(false, Ordering::SeqCst);
         self.kill_receiver.store(false, Ordering::SeqCst);
+        self.pipe.set_stop_flag(self.stop_receiver.clone());
 
         let pipe = self.pipe.clone();
         let sink = self.core.clone();
@@ -406,12 +410,10 @@ impl U3vDataStream {
         let device = device.clone();
         let me = self.clone();
         ACTIVE_RX_THREADS.fetch_add(1, Ordering::SeqCst);
-        let handle = match std::thread::Builder::new()
-            .name(name)
-            .spawn(move || {
-                let _active = ActiveRxGuard;
-                receiver_loop(pipe, sink, stop, kill, stats, geometry, me, device)
-            }) {
+        let handle = match std::thread::Builder::new().name(name).spawn(move || {
+            let _active = ActiveRxGuard;
+            receiver_loop(pipe, sink, stop, kill, stats, geometry, me, device)
+        }) {
             Ok(handle) => handle,
             Err(e) => {
                 ACTIVE_RX_THREADS.fetch_sub(1, Ordering::SeqCst);
@@ -429,16 +431,26 @@ impl U3vDataStream {
         Ok(())
     }
 
-    /// Receiver-fatal recovery (desync / IO error): force the engine to
-    /// the stopped state and wake pending event waiters with an abort, so
-    /// `DSGetInfo(IS_GRABBING)` reports reality and consumers do not block
-    /// forever on a dead stream (audit C16).
+    /// Receiver-fatal recovery (desync / IO error): best-effort drop
+    /// Stream Enable, force the engine to the stopped state and wake all
+    /// pending event waiters with an abort, so `DSGetInfo(IS_GRABBING)`
+    /// reports reality and consumers do not block forever (audit C16).
     pub fn on_receiver_fatal(self: &Arc<Self>) {
+        // Short try_lock on the control client only (never holding other
+        // locks): a busy/dead control channel must not wedge the receiver.
+        // DSStopAcquisition/close still disable SIRM via stop_sequence.
+        if let Some(device) = self.parent.upgrade() {
+            if device.access != DeviceAccess::Monitor {
+                if let Ok(c) = device.client.try_lock() {
+                    disable_sirm(&c, &self.sirm);
+                }
+            }
+        }
         self.core.abort_engine();
         self.pipe.cancel_pending_read();
         if let Ok(events) = self.events.lock() {
             for ev in events.values() {
-                ev.queue.kill_one();
+                ev.queue.abort_all();
             }
         }
     }
@@ -539,6 +551,98 @@ impl U3vDataStream {
             .expect("buffer handles lock")
             .remove(&id);
     }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn for_test(
+        device: &Arc<U3vDevice>,
+        pipe: Arc<dyn UsbPipe>,
+        required_payload: u64,
+    ) -> Arc<Self> {
+        let core = Arc::new(DsCore::new());
+        core.set_expected_payload_size(required_payload as usize);
+        Arc::new(Self {
+            parent: Arc::downgrade(device),
+            core,
+            channel_index: 0,
+            sirm: SirmInfo {
+                address: 0x10_000,
+                si_info: 0,
+                required_payload,
+                required_leader: IMAGE_LEADER_LEN as u32,
+                required_trailer: IMAGE_TRAILER_LEN as u32,
+                supported_modes: sirm::MODE_STANDARD,
+                payload_mode: sirm::MODE_STANDARD,
+            },
+            pipe,
+            receiver: Mutex::new(None),
+            stop_receiver: Arc::new(AtomicBool::new(false)),
+            kill_receiver: Arc::new(AtomicBool::new(false)),
+            geometry: Mutex::new(None),
+            events: Mutex::new(HashMap::new()),
+            buffer_handles: Mutex::new(HashMap::new()),
+            receiver_stats: Arc::new(Mutex::new(ReceiverStats::default())),
+        })
+    }
+}
+
+/// Reused staging buffers for a receiver run: allocated once outside the
+/// block loop and resized only if geometry needs a larger window.
+struct BlockBuffers {
+    leader: Vec<u8>,
+    trailer: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+impl BlockBuffers {
+    fn new(geometry: &TransferGeometry, mps: u16) -> Self {
+        let m = usize::from(mps.max(1));
+        Self {
+            leader: vec![0u8; Self::leader_len(geometry, mps).max(m)],
+            trailer: vec![0u8; Self::trailer_len(geometry, mps).max(m)],
+            scratch: vec![
+                0u8;
+                (usbio::align_request(
+                    geometry
+                        .transfer_size
+                        .max(geometry.final1)
+                        .max(geometry.final2)
+                        .max(64),
+                    mps,
+                ) as usize)
+                    .max(m)
+            ],
+        }
+    }
+
+    fn leader_len(geometry: &TransferGeometry, mps: u16) -> usize {
+        (usbio::align_request(geometry.max_leader, mps) as usize).max(usize::from(mps.max(1)))
+    }
+
+    fn trailer_len(geometry: &TransferGeometry, mps: u16) -> usize {
+        (usbio::align_request(geometry.max_trailer, mps) as usize).max(usize::from(mps.max(1)))
+    }
+}
+
+/// Run `f` with a temporary slice into the exclusively reserved GenTL
+/// buffer at `target.base + offset` of length `len`. The slice lifetime is
+/// bounded by `f`, so it can never be held across a `DsCore` (`sink`) call.
+fn with_target_window<R>(
+    target: &FrameTarget,
+    offset: usize,
+    len: usize,
+    f: impl FnOnce(&mut [u8]) -> R,
+) -> Option<R> {
+    let end = offset.checked_add(len)?;
+    if end > target.capacity || target.base.is_null() {
+        return None;
+    }
+    // SAFETY: `target` is an exclusive Filling reservation between
+    // `begin_frame` and `on_frame`/`abort_frame`; `[offset, end)` is within
+    // `capacity`, and the window length passed by the caller is MPS-aligned
+    // so RAW_IO piece accumulation fits inside it. `f` only performs USB
+    // reads and returns before any `sink` method is called again.
+    let slice = unsafe { std::slice::from_raw_parts_mut(target.base.add(offset), len) };
+    Some(f(slice))
 }
 
 /// The receiver thread body: read one block after another off the bulk
@@ -558,6 +662,7 @@ fn receiver_loop(
     // thread holds `stream`), so a reference is safe here.
     let required_payload = stream.sirm.required_payload;
     let mut state = ReceiverState::default();
+    let mut bufs = BlockBuffers::new(&geometry, pipe.max_packet());
     loop {
         if stop.load(Ordering::SeqCst) {
             // Idle stop: no block in flight to finish.
@@ -571,17 +676,22 @@ fn receiver_loop(
             &stop,
             &geometry,
             required_payload,
+            &mut bufs,
         ) {
             BlockOutcome::Completed => {}
             BlockOutcome::Stopped => {
                 state.abandon(&sink, kill.load(Ordering::SeqCst));
                 break;
             }
-            BlockOutcome::Desync(_why) => {
-                // Without a parseable stream the block boundaries are
-                // unknowable; the receiver cannot re-synchronize. The
-                // specific counter was bumped at the failing site. The
-                // engine must reflect the death (audit C16).
+            BlockOutcome::Desync(why) => {
+                // Without a parseable stream after bounded piece-boundary
+                // resync (or on a hard I/O error) the receiver cannot
+                // continue safely. The engine must reflect death (C16).
+                gentl_core::diag_log!(
+                    gentl_core::diag::LogLevel::Error,
+                    "u3v-stream",
+                    "receiver fatal: {why}"
+                );
                 state.abandon(&sink, true);
                 stream.on_receiver_fatal();
                 break;
@@ -605,6 +715,9 @@ struct ReceiverState {
     in_flight: Option<u64>,
     /// Highest block id seen; continuity gaps count lost blocks.
     last_block: Option<u64>,
+    /// Last successful leader resync — bounds resync frequency to at most
+    /// one per second so persistent misalignment cannot spin the host.
+    last_resync: Option<Instant>,
     stats: ReceiverStats,
 }
 
@@ -616,6 +729,154 @@ impl ReceiverState {
     }
 }
 
+/// Bounded piece-boundary leader resync limits (§5.2.1.2 / §5.2.2.2: each
+/// leader is one USB transfer, terminated by a short packet or ZLP, so
+/// piece boundaries are candidate block boundaries).
+const RESYNC_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const RESYNC_MAX_PIECES: u64 = 64;
+const RESYNC_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+enum LeaderAcquire {
+    Image(ImageLeader),
+    Done(BlockOutcome),
+}
+
+fn non_image_drain(
+    pipe: &dyn UsbPipe,
+    geometry: &TransferGeometry,
+    state: &mut ReceiverState,
+    stop: &AtomicBool,
+    bufs: &mut BlockBuffers,
+) -> BlockOutcome {
+    state.stats.unsupported_payload += 1;
+    match drain_payload_and_trailer_bufs(pipe, geometry, stop, &mut bufs.scratch, &mut bufs.trailer)
+    {
+        DrainOutcome::Done => BlockOutcome::Completed,
+        DrainOutcome::Stop => BlockOutcome::Stopped,
+        DrainOutcome::Desync => {
+            state.stats.io_errors += 1;
+            BlockOutcome::Desync("drain")
+        }
+    }
+}
+
+fn resync_leader(
+    pipe: &dyn UsbPipe,
+    sink: &Arc<DsCore>,
+    geometry: &TransferGeometry,
+    state: &mut ReceiverState,
+    stop: &AtomicBool,
+    bufs: &mut BlockBuffers,
+    first_bad_bytes: u64,
+) -> LeaderAcquire {
+    state.abandon(sink, true);
+    if state
+        .last_resync
+        .is_some_and(|t| t.elapsed() < RESYNC_MIN_INTERVAL)
+    {
+        state.stats.malformed_leaders += 1;
+        return LeaderAcquire::Done(BlockOutcome::Desync("leader resync rate limited"));
+    }
+    let leader_cap = BlockBuffers::leader_len(geometry, pipe.max_packet());
+    if bufs.leader.len() < leader_cap {
+        bufs.leader.resize(leader_cap, 0);
+    }
+    let mps_usize = usize::from(pipe.max_packet().max(1));
+    let mut pieces = 1u64;
+    let mut bytes = first_bad_bytes;
+    loop {
+        if pieces >= RESYNC_MAX_PIECES || bytes > RESYNC_MAX_BYTES {
+            gentl_core::diag_log!(
+                gentl_core::diag::LogLevel::Warn,
+                "u3v-stream",
+                "leader resync gave up after {pieces} pieces / {bytes} bytes"
+            );
+            return LeaderAcquire::Done(BlockOutcome::Desync("leader resync limit exceeded"));
+        }
+        // Inter-block idle mode: only stop or a hard USB error ends the scan.
+        let n = match usbio::read_piece_capped(
+            pipe,
+            &mut bufs.leader[..leader_cap],
+            mps_usize,
+            stop,
+            false,
+        ) {
+            Ok(n) => n as usize,
+            Err(ReadAbort::Stop) => return LeaderAcquire::Done(BlockOutcome::Stopped),
+            Err(ReadAbort::Io(_)) => {
+                state.stats.io_errors += 1;
+                return LeaderAcquire::Done(BlockOutcome::Desync("leader resync read failed"));
+            }
+        };
+        pieces += 1;
+        bytes += n as u64;
+        state.stats.malformed_leaders += 1;
+        match decode_image_leader(&bufs.leader[..n]) {
+            Ok(leader) => {
+                state.stats.resyncs += 1;
+                state.last_resync = Some(Instant::now());
+                gentl_core::diag_log!(
+                    gentl_core::diag::LogLevel::Info,
+                    "u3v-stream",
+                    "resynced to U3VL leader block_id={} after {pieces} candidate pieces",
+                    leader.block_id
+                );
+                return LeaderAcquire::Image(leader);
+            }
+            Err(LeaderError::UnsupportedPayloadType(_)) => {
+                // Also a valid U3VL block boundary: resync back into block
+                // framing and drain the non-image payload/trailer.
+                state.stats.resyncs += 1;
+                state.last_resync = Some(Instant::now());
+                return LeaderAcquire::Done(non_image_drain(pipe, geometry, state, stop, bufs));
+            }
+            Err(_) => continue,
+        }
+    }
+}
+
+fn acquire_leader(
+    pipe: &dyn UsbPipe,
+    sink: &Arc<DsCore>,
+    state: &mut ReceiverState,
+    stop: &AtomicBool,
+    geometry: &TransferGeometry,
+    bufs: &mut BlockBuffers,
+) -> LeaderAcquire {
+    let leader_cap = BlockBuffers::leader_len(geometry, pipe.max_packet());
+    if bufs.leader.len() < leader_cap {
+        bufs.leader.resize(leader_cap, 0);
+    }
+    let mps_usize = usize::from(pipe.max_packet().max(1));
+    // Inter-block idle mode: externally-triggered frames may arrive with
+    // arbitrarily long gaps and must not trip an idle timeout.
+    let n = match usbio::read_piece_capped(
+        pipe,
+        &mut bufs.leader[..leader_cap],
+        mps_usize,
+        stop,
+        false,
+    ) {
+        Ok(n) => n as usize,
+        Err(ReadAbort::Stop) => return LeaderAcquire::Done(BlockOutcome::Stopped),
+        Err(ReadAbort::Io(_)) => {
+            state.stats.io_errors += 1;
+            return LeaderAcquire::Done(BlockOutcome::Desync("leader read failed"));
+        }
+    };
+    if n > 0 {
+        match decode_image_leader(&bufs.leader[..n]) {
+            Ok(l) => return LeaderAcquire::Image(l),
+            Err(LeaderError::UnsupportedPayloadType(_)) => {
+                return LeaderAcquire::Done(non_image_drain(pipe, geometry, state, stop, bufs));
+            }
+            Err(_) => {}
+        }
+    }
+    state.stats.malformed_leaders += 1;
+    resync_leader(pipe, sink, geometry, state, stop, bufs, n as u64)
+}
+
 /// Read one data block: leader, payload sequence, trailer (§5.2/§5.5).
 fn read_block(
     pipe: &dyn UsbPipe,
@@ -624,31 +885,12 @@ fn read_block(
     stop: &AtomicBool,
     geometry: &TransferGeometry,
     required_payload: u64,
+    bufs: &mut BlockBuffers,
 ) -> BlockOutcome {
     // -- Leader (single transfer, §5.2.1.2) ------------------------------
-    // Request length must be a multiple of the endpoint MPS (RAW_IO
-    // contract on Windows); the piece itself ends on a short packet, so
-    // `n` stays the true size.
-    let mps = u32::from(pipe.max_packet().max(1));
-    let mut leader_buf =
-        vec![0u8; usbio::align_request(geometry.max_leader, pipe.max_packet()) as usize];
-    let n = match usbio::read_piece_capped(pipe, &mut leader_buf, mps as usize, stop, false) {
-        Ok(n) => n as usize,
-        Err(ReadAbort::Stop) => return BlockOutcome::Stopped,
-        Err(ReadAbort::Io(_)) => {
-            state.stats.io_errors += 1;
-            return BlockOutcome::Desync("leader read failed");
-        }
-    };
-    if n == 0 {
-        // A dropped leader transfer is a device-side error; block
-        // boundaries are unknowable from here.
-        state.stats.malformed_leaders += 1;
-        return BlockOutcome::Desync("zero-length leader transfer");
-    }
-    let leader = match decode_image_leader(&leader_buf[..n]) {
-        Ok(l) => l,
-        Err(e) => return leader_failure(pipe, &geometry, state, stop, e),
+    let leader = match acquire_leader(pipe, sink, state, stop, geometry, bufs) {
+        LeaderAcquire::Image(l) => l,
+        LeaderAcquire::Done(outcome) => return outcome,
     };
 
     // Block continuity (§5.5.4.3: skipped ids mean discarded blocks).
@@ -673,9 +915,7 @@ fn read_block(
         chunk: None,
     };
     // Expected payload: the leader-derived size when the pixel format is
-    // known, else the SIRM-declared SI Required Payload Size (§5.4.1.3) —
-    // the register exists exactly for buffer sizing and lets unknown or
-    // custom pixel formats stream instead of being dropped.
+    // known, else the SIRM-declared SI Required Payload Size (§5.4.1.3).
     let expected = meta.payload_bytes().unwrap_or(required_payload as usize);
 
     // -- Reserve the output buffer (zero-copy target) ---------------------
@@ -686,12 +926,12 @@ fn read_block(
             None
         }
         Err(FrameError::TooSmall) => {
+            // Core already delivered the too-small buffer flagged
+            // incomplete/data_larger_than_buffer; drain our pipe cleanly.
             state.stats.blocks_dropped_too_small += 1;
             None
         }
         Err(FrameError::NotAcquiring) => {
-            // The engine stopped mid-block (auto-stop race): keep the
-            // pipe in sync, deliver nothing.
             state.stats.blocks_dropped_error += 1;
             None
         }
@@ -699,64 +939,87 @@ fn read_block(
     state.in_flight = target.as_ref().map(|t| t.token);
 
     // -- Payload sequence (§5.2.1.3) --------------------------------------
-    let mut written: u64 = 0;
+    let mps_usize = usize::from(pipe.max_packet().max(1));
+    // `received_total` counts every payload byte pulled from the pipe
+    // (passed to `frame_progress` so core latches `data_larger_than_buffer`
+    // when bytes exceeded buffer capacity); `stored` tracks how many bytes
+    // were actually written into the consumer buffer (never overflows).
+    let mut received_total: u64 = 0;
+    let mut stored: usize = 0;
     let mut short_seen = false;
-    let mut scratch = vec![0u8; geometry.transfer_size.max(geometry.final1).max(64) as usize];
-    let transfers: Vec<u32> = (0..geometry.transfer_count)
-        .map(|_| geometry.transfer_size)
-        .chain([geometry.final1, geometry.final2])
-        .collect();
+    let max_piece = geometry
+        .transfer_size
+        .max(geometry.final1)
+        .max(geometry.final2);
+    let scratch_cap =
+        (usbio::align_request(max_piece.max(64), pipe.max_packet()) as usize).max(mps_usize);
+    if bufs.scratch.len() < scratch_cap {
+        bufs.scratch.resize(scratch_cap, 0);
+    }
+
+    let transfers = std::iter::repeat(geometry.transfer_size)
+        .take(geometry.transfer_count as usize)
+        .chain([geometry.final1, geometry.final2]);
     for size in transfers {
         if size == 0 {
             continue;
         }
-        let size = size as u64;
-        // Bytes after the first short/ZLP transfer are irrelevant
-        // (R-127sr) and land in the scratch buffer.
-        // RAW_IO: every request goes through the aligned staging scratch
-        // and pieces are accumulated to their exact planned size (the
-        // device may split one logical transfer into several short
-        // transactions mid-piece — observed in the field, UQ16). Data is
-        // then copied into the consumer buffer while the piece still
-        // belongs to the frame; after the first short piece everything
-        // lands in scratch and is discarded (R-127sr).
-        if short_seen {
-            // Drain the remaining planned transfers of this block.
-            let request = usbio::align_request(size as u32, pipe.max_packet()) as usize;
-            if request > scratch.len() {
-                scratch.resize(request, 0);
-            }
-            let n = match usbio::read_piece_exact(
-                pipe,
-                &mut scratch[..request],
-                size as usize,
-                mps as usize,
-                stop,
-            ) {
-                Ok((n, _terminated)) => n as u64,
-                Err(ReadAbort::Stop) => return BlockOutcome::Stopped,
-                Err(ReadAbort::Io(_)) => {
-                    state.stats.io_errors += 1;
-                    state.abandon(sink, false);
-                    return BlockOutcome::Desync("payload drain failed");
+        let size_usize = size as usize;
+        let request = usbio::align_request(size, pipe.max_packet()) as usize;
+
+        // Fast path: aligned piece window fits fully inside the remaining
+        // GenTL buffer capacity and no earlier short/ZLP occurred — read
+        // straight into the reserved buffer with zero intermediate memcpy.
+        if !short_seen {
+            if let Some(t) = target.as_ref() {
+                if t.capacity - stored >= request {
+                    let r = with_target_window(t, stored, request, |win| {
+                        usbio::read_piece_exact(pipe, win, size_usize, mps_usize, stop, true)
+                    });
+                    let (n, terminated) = match r {
+                        Some(Ok((n, terminated))) => (n, terminated),
+                        Some(Err(ReadAbort::Stop)) => return BlockOutcome::Stopped,
+                        None | Some(Err(ReadAbort::Io(_))) => {
+                            state.stats.io_errors += 1;
+                            state.abandon(sink, false);
+                            return BlockOutcome::Desync("payload read failed");
+                        }
+                    };
+                    // Borrow of target window ended inside with_target_window
+                    // before touching sink/frame_progress.
+                    let n = u64::from(n);
+                    state.stats.transfers += 1;
+                    state.stats.payload_bytes += n;
+                    stored += n as usize;
+                    received_total += n;
+                    if terminated || n < u64::from(size) {
+                        short_seen = true;
+                    }
+                    if let Some(token) = state.in_flight {
+                        let filled = usize::try_from(received_total).unwrap_or(usize::MAX);
+                        sink.frame_progress(token, filled, Some(meta));
+                    }
+                    continue;
                 }
-            };
-            state.stats.transfers += 1;
-            let _ = n;
-            continue;
+            }
         }
-        let request = usbio::align_request(size as u32, pipe.max_packet()) as usize;
-        if request > scratch.len() {
-            scratch.resize(request, 0);
+
+        // Fallback / drain path: read into reused scratch; copy into the
+        // consumer buffer only up to remaining capacity (after a short/ZLP
+        // terminator the remaining planned pieces are still read to drain
+        // the block per R-127sr, and their bytes land in scratch only).
+        if bufs.scratch.len() < request {
+            bufs.scratch.resize(request, 0);
         }
         let (n, terminated) = match usbio::read_piece_exact(
             pipe,
-            &mut scratch[..request],
-            size as usize,
-            mps as usize,
+            &mut bufs.scratch[..request],
+            size_usize,
+            mps_usize,
             stop,
+            true,
         ) {
-            Ok((n, terminated)) => (n as u64, terminated),
+            Ok((n, terminated)) => (u64::from(n), terminated),
             Err(ReadAbort::Stop) => return BlockOutcome::Stopped,
             Err(ReadAbort::Io(_)) => {
                 state.stats.io_errors += 1;
@@ -765,31 +1028,56 @@ fn read_block(
             }
         };
         state.stats.transfers += 1;
-        if let Some(t) = target.as_ref() {
-            if written + n <= t.capacity as u64 {
-                // SAFETY: exclusive reservation; written+n <= capacity.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        scratch.as_ptr(),
-                        t.base.add(written as usize),
-                        n as usize,
-                    );
+        if !short_seen {
+            if let Some(t) = target.as_ref() {
+                let take = (n as usize).min(t.capacity.saturating_sub(stored));
+                if take > 0 {
+                    // SAFETY: exclusive Filling reservation; `stored` and
+                    // `take` are bounded by `t.capacity` so the copy never
+                    // writes past the consumer buffer.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            bufs.scratch.as_ptr(),
+                            t.base.add(stored),
+                            take,
+                        );
+                    }
+                    stored += take;
+                    state.stats.payload_bytes += take as u64;
                 }
-                state.stats.payload_bytes += n;
-            } else {
+            }
+            if terminated || n < u64::from(size) {
                 short_seen = true;
             }
         }
-        written += n;
-        if terminated || n < u64::from(size as u32) {
-            short_seen = true;
+        received_total += n;
+        if let Some(token) = state.in_flight {
+            // Post-short drained bytes (short_seen) are not image bytes
+            // (R-127sr); report only stored bytes so they never latch a
+            // spurious overflow. Overflow before the short packet was
+            // already reported on the piece that exceeded capacity.
+            let progress_bytes = if short_seen {
+                stored as u64
+            } else {
+                received_total
+            };
+            let filled = usize::try_from(progress_bytes).unwrap_or(usize::MAX);
+            sink.frame_progress(token, filled, Some(meta));
         }
     }
 
     // -- Trailer (single transfer, §5.2.1.4) -------------------------------
-    let mut trailer_buf =
-        vec![0u8; usbio::align_request(geometry.max_trailer, pipe.max_packet()) as usize];
-    let n = match usbio::read_piece_capped(pipe, &mut trailer_buf, mps as usize, stop, true) {
+    let trailer_cap = BlockBuffers::trailer_len(geometry, pipe.max_packet());
+    if bufs.trailer.len() < trailer_cap {
+        bufs.trailer.resize(trailer_cap, 0);
+    }
+    let n = match usbio::read_piece_capped(
+        pipe,
+        &mut bufs.trailer[..trailer_cap],
+        mps_usize,
+        stop,
+        true,
+    ) {
         Ok(n) => n as usize,
         Err(ReadAbort::Stop) => return BlockOutcome::Stopped,
         Err(ReadAbort::Io(_)) => {
@@ -799,7 +1087,7 @@ fn read_block(
         }
     };
     state.stats.transfers += 1;
-    let trailer = match decode_image_trailer(&trailer_buf[..n]) {
+    let trailer = match decode_image_trailer(&bufs.trailer[..n]) {
         Ok(t) => t,
         Err(TrailerError::BadMagic) => {
             state.abandon(sink, false);
@@ -841,77 +1129,45 @@ fn read_block(
         }
     }
 
-    // Variable frame size: the trailer's size_y is the actual height
-    // (CR-86st), making payload_bytes() match the valid rows. Carry the
-    // byte count actually written as well: U3V has no GVSP trailer byte
-    // count, and an unknown PixelFormat must still report SIZE_FILLED.
+    // Variable frame size: trailer size_y is actual rows (CR-86st).
     let image_meta = FrameMeta {
         delivered_height: Some(trailer.size_y.min(meta.height)),
         ..meta
     };
-    // Extended chunk (§5.5.5.2): the payload is the image as the first
-    // chunk (image data padded to 4 bytes, then its 8-byte tag) followed by
-    // additional chunks. valid_payload_size bounds the payload; transfer
-    // padding may follow. Chunk tags are little-endian (§5.5.6/CR-91st).
+    let written_bound = usize::try_from(received_total).unwrap_or(usize::MAX);
+    // Extended chunk (§5.5.5.2/§5.5.6/CR-91st): chunk region bounded by
+    // valid_payload_size and bytes actually received.
     let chunk = if leader.is_extended_chunk() {
         extended_chunk_region(
             image_meta.payload_bytes().unwrap_or(0),
             trailer.valid_payload_size,
-            written as usize,
+            written_bound,
             trailer.chunk_layout_id,
         )
     } else {
         None
     };
+    // R-70st: valid_payload_size excludes transfer padding; SIZE_FILLED is
+    // min(received, valid_payload_size). `core::ds::on_frame` uses
+    // max(meta.payload_bytes, inflight.filled) once `frame_progress` ran,
+    // so record a final progress of exactly `filled_valid` before
+    // `on_frame`; any earlier overflow (> capacity) stays latched in
+    // `inflight.overflow` and still raises DATA_LARGER_THAN_BUFFER.
+    let filled_valid_u64 = received_total.min(trailer.valid_payload_size);
+    let filled_valid = usize::try_from(filled_valid_u64).unwrap_or(usize::MAX);
     let meta = FrameMeta {
-        // R-70st: valid_payload_size excludes transfer padding; report it
-        // as SIZE_FILLED instead of every received byte.
-        payload_bytes: Some((written.min(trailer.valid_payload_size)) as usize),
+        payload_bytes: Some(filled_valid),
         chunk,
         ..image_meta
     };
     if let Some(t) = target.as_ref() {
+        sink.frame_progress(t.token, filled_valid, Some(meta));
         if sink.on_frame(t.token, leader.block_id, meta, &[]).is_some() {
             state.stats.blocks_delivered += 1;
         }
     }
     state.in_flight = None;
     BlockOutcome::Completed
-}
-
-/// Leader decode failed: count it, drain what is drainable (non-image
-/// payloads keep the pipe in sync), and decide whether the receiver can
-/// go on.
-fn leader_failure(
-    pipe: &dyn UsbPipe,
-    geometry: &TransferGeometry,
-    state: &mut ReceiverState,
-    stop: &AtomicBool,
-    err: LeaderError,
-) -> BlockOutcome {
-    match err {
-        LeaderError::UnsupportedPayloadType(_) => {
-            // Not an image payload: drain the block without touching the
-            // buffer pools (chunk/GenDC payloads are not implemented).
-            state.stats.unsupported_payload += 1;
-            match drain_payload_and_trailer(pipe, geometry, stop) {
-                DrainOutcome::Done => BlockOutcome::Completed,
-                DrainOutcome::Stop => BlockOutcome::Stopped,
-                DrainOutcome::Desync => {
-                    state.stats.io_errors += 1;
-                    BlockOutcome::Desync("drain")
-                }
-            }
-        }
-        LeaderError::BadMagic => {
-            state.stats.malformed_leaders += 1;
-            BlockOutcome::Desync("leader magic")
-        }
-        LeaderError::TooShort | LeaderError::BadSize => {
-            state.stats.malformed_leaders += 1;
-            BlockOutcome::Desync("leader size")
-        }
-    }
 }
 
 pub(crate) enum DrainOutcome {
@@ -922,33 +1178,69 @@ pub(crate) enum DrainOutcome {
 
 /// Consume the rest of a block whose payload type we do not deliver:
 /// payload transfers per the programmed geometry, then the trailer.
-/// Shared by the zero-copy receiver and the `client` facade's
-/// library-shaped block reader.
+/// Uses MPS-aligned piece readers (`read_piece_exact` / `read_piece_capped`)
+/// so non-image blocks of multiple MPS pieces are fully drained and do not
+/// leave stray payload bytes in front of the next leader. Shared by the
+/// zero-copy receiver and the `client` facade's block reader.
 pub(crate) fn drain_payload_and_trailer(
     pipe: &dyn UsbPipe,
     geometry: &TransferGeometry,
     stop: &AtomicBool,
 ) -> DrainOutcome {
-    let mut scratch = vec![0u8; geometry.transfer_size.max(geometry.final1).max(64) as usize];
-    let transfers: Vec<u32> = (0..geometry.transfer_count)
-        .map(|_| geometry.transfer_size)
-        .chain([geometry.final1, geometry.final2])
-        .collect();
+    let mps = pipe.max_packet();
+    let mut scratch = vec![
+        0u8;
+        (usbio::align_request(
+            geometry
+                .transfer_size
+                .max(geometry.final1)
+                .max(geometry.final2)
+                .max(64),
+            mps,
+        ) as usize)
+            .max(usize::from(mps.max(1)))
+    ];
+    let mut trailer = vec![0u8; BlockBuffers::trailer_len(geometry, mps)];
+    drain_payload_and_trailer_bufs(pipe, geometry, stop, &mut scratch, &mut trailer)
+}
+
+fn drain_payload_and_trailer_bufs(
+    pipe: &dyn UsbPipe,
+    geometry: &TransferGeometry,
+    stop: &AtomicBool,
+    scratch: &mut Vec<u8>,
+    trailer_buf: &mut Vec<u8>,
+) -> DrainOutcome {
+    let mps_usize = usize::from(pipe.max_packet().max(1));
+    let transfers = std::iter::repeat(geometry.transfer_size)
+        .take(geometry.transfer_count as usize)
+        .chain([geometry.final1, geometry.final2]);
     for size in transfers {
         if size == 0 {
             continue;
         }
-        if (size as usize) > scratch.len() {
-            scratch.resize(size as usize, 0);
+        let request = usbio::align_request(size, pipe.max_packet()) as usize;
+        if scratch.len() < request {
+            scratch.resize(request, 0);
         }
-        match poll_read(pipe, &mut scratch[..size as usize], stop, true) {
+        match usbio::read_piece_exact(
+            pipe,
+            &mut scratch[..request],
+            size as usize,
+            mps_usize,
+            stop,
+            true,
+        ) {
             Ok(_) => {}
             Err(ReadAbort::Stop) => return DrainOutcome::Stop,
             Err(ReadAbort::Io(_)) => return DrainOutcome::Desync,
         }
     }
-    let mut trailer = vec![0u8; geometry.max_trailer as usize];
-    match poll_read(pipe, &mut trailer, stop, true) {
+    let trailer_len = BlockBuffers::trailer_len(geometry, pipe.max_packet());
+    if trailer_buf.len() < trailer_len {
+        trailer_buf.resize(trailer_len, 0);
+    }
+    match usbio::read_piece_capped(pipe, &mut trailer_buf[..trailer_len], mps_usize, stop, true) {
         Ok(_) => DrainOutcome::Done,
         Err(ReadAbort::Stop) => DrainOutcome::Stop,
         Err(ReadAbort::Io(_)) => DrainOutcome::Desync,
@@ -1193,14 +1485,8 @@ mod tests {
         core.start_acquisition(1).expect("start");
         let stop = AtomicBool::new(false);
         let mut state = ReceiverState::default();
-        let outcome = read_block(
-            &pipe,
-            &core,
-            &mut state,
-            &stop,
-            &geometry,
-            0,
-        );
+        let mut bufs = BlockBuffers::new(&geometry, pipe.max_packet());
+        let outcome = read_block(&pipe, &core, &mut state, &stop, &geometry, 0, &mut bufs);
         assert!(matches!(outcome, BlockOutcome::Completed));
 
         let (meta, filled, base) = core
@@ -1224,5 +1510,472 @@ mod tests {
         assert_eq!(chunks[0].len, 8);
         // GenTL reports offsets relative to the buffer base (offset 12+0).
         assert_eq!(chunks[0].offset, 0);
+    }
+
+    mod stream_pipe_tests {
+        use super::*;
+        use crate::packets::{
+            encode_image_leader, encode_image_trailer, ImageLeader, GENCP_SUCCESS,
+            PAYLOAD_TYPE_IMAGE,
+        };
+        use crate::usbio::mock::{MockStep, ScriptPipe};
+
+        const MPS: u16 = 512;
+        const MONO8: u32 = gentl_core::pixfmt::PFNC_MONO8;
+
+        fn geom(ts: u32, count: u32, f1: u32) -> TransferGeometry {
+            TransferGeometry {
+                max_leader: IMAGE_LEADER_LEN as u32,
+                transfer_size: ts,
+                transfer_count: count,
+                final1: f1,
+                final2: 0,
+                max_trailer: IMAGE_TRAILER_LEN as u32,
+            }
+        }
+
+        fn leader(block_id: u64, payload_type: u16, pf: u32, w: u32, h: u32) -> Vec<u8> {
+            encode_image_leader(&ImageLeader {
+                leader_size: IMAGE_LEADER_LEN as u16,
+                block_id,
+                payload_type,
+                timestamp: 1000 + block_id,
+                pixel_format: pf,
+                size_x: w,
+                size_y: h,
+                offset_x: 0,
+                offset_y: 0,
+                padding_x: 0,
+            })
+            .to_vec()
+        }
+
+        fn trailer(block_id: u64, valid: u64, size_y: u32) -> Vec<u8> {
+            encode_image_trailer(block_id, GENCP_SUCCESS, valid, size_y).to_vec()
+        }
+
+        fn pattern(n: usize, seed: u8) -> Vec<u8> {
+            (0..n)
+                .map(|i| ((i * 37) as u8).wrapping_add(seed))
+                .collect()
+        }
+
+        fn running_core(buf_sizes: &[usize]) -> (Arc<DsCore>, Vec<u64>) {
+            let core = Arc::new(DsCore::new());
+            let mut ids = Vec::new();
+            for &sz in buf_sizes {
+                let id = core
+                    .announce_owned(sz, std::ptr::null_mut())
+                    .expect("announce");
+                core.queue_buffer(id).expect("queue");
+                ids.push(id);
+            }
+            core.start_acquisition(100).expect("start");
+            (core, ids)
+        }
+
+        #[test]
+        fn direct_write_multi_piece_matches_pixels_and_size_filled() {
+            let p = pattern(2048, 7);
+            let steps = vec![
+                MockStep::Bytes(leader(5, PAYLOAD_TYPE_IMAGE, MONO8, 32, 64)),
+                // Piece 1 (1024) split into two full-MPS transactions.
+                MockStep::Bytes(p[..512].to_vec()),
+                MockStep::Bytes(p[512..1024].to_vec()),
+                // Piece 2 (1024) in one transfer.
+                MockStep::Bytes(p[1024..].to_vec()),
+                MockStep::Bytes(trailer(5, 2048, 64)),
+            ];
+            let pipe = ScriptPipe::new(MPS, steps);
+            let (core, ids) = running_core(&[2048]);
+            let mut state = ReceiverState::default();
+            let stop = AtomicBool::new(false);
+            let mut bufs = BlockBuffers::new(&geom(1024, 1, 1024), MPS);
+            let out = read_block(
+                &pipe,
+                &core,
+                &mut state,
+                &stop,
+                &geom(1024, 1, 1024),
+                2048,
+                &mut bufs,
+            );
+            assert!(matches!(out, BlockOutcome::Completed));
+            let (filled, incomplete, larger, block_id, meta, bytes) = core
+                .with_buffer(ids[0], |b| {
+                    // SAFETY: b.size() bytes owned by buffer.
+                    let data = unsafe {
+                        std::slice::from_raw_parts(b.base_ptr() as *const u8, b.size()).to_vec()
+                    };
+                    (
+                        b.filled_size,
+                        b.incomplete,
+                        b.data_larger_than_buffer(),
+                        b.block_id,
+                        b.meta.unwrap(),
+                        data,
+                    )
+                })
+                .expect("buffer");
+            assert_eq!(filled, 2048);
+            assert!(!incomplete);
+            assert!(!larger);
+            assert_eq!(block_id, 5);
+            assert_eq!(meta.delivered_height, Some(64));
+            assert_eq!(&bytes[..2048], &p[..]);
+            assert_eq!(state.stats.blocks_delivered, 1);
+        }
+
+        #[test]
+        fn trailer_valid_size_bounds_filled_and_variable_height() {
+            // Case 1: device sent 2048 bytes, trailer valid_payload_size=1900.
+            let p = pattern(2048, 11);
+            let pipe = ScriptPipe::new(
+                MPS,
+                vec![
+                    MockStep::Bytes(leader(1, PAYLOAD_TYPE_IMAGE, MONO8, 32, 64)),
+                    MockStep::Bytes(p[..1024].to_vec()),
+                    MockStep::Bytes(p[1024..].to_vec()),
+                    MockStep::Bytes(trailer(1, 1900, 64)),
+                ],
+            );
+            let (core, ids) = running_core(&[4096]);
+            let mut state = ReceiverState::default();
+            let mut bufs = BlockBuffers::new(&geom(1024, 1, 1024), MPS);
+            assert!(matches!(
+                read_block(
+                    &pipe,
+                    &core,
+                    &mut state,
+                    &AtomicBool::new(false),
+                    &geom(1024, 1, 1024),
+                    2048,
+                    &mut bufs
+                ),
+                BlockOutcome::Completed
+            ));
+            assert_eq!(
+                core.with_buffer(ids[0], |b| b.filled_size),
+                Some(1900),
+                "SIZE_FILLED == min(received, valid_payload_size)"
+            );
+
+            // Case 2: short second piece (200 bytes, non-MPS) + variable height.
+            let pipe2 = ScriptPipe::new(
+                MPS,
+                vec![
+                    MockStep::Bytes(leader(2, PAYLOAD_TYPE_IMAGE, MONO8, 32, 64)),
+                    MockStep::Bytes(p[..1024].to_vec()),
+                    MockStep::Bytes(p[1024..1224].to_vec()),
+                    // Extra planned piece data after short should be drained;
+                    // here sequence ended so trailer follows directly.
+                    MockStep::Bytes(trailer(2, 1224, 20)),
+                ],
+            );
+            let (core2, ids2) = running_core(&[4096]);
+            let mut state2 = ReceiverState::default();
+            let mut bufs2 = BlockBuffers::new(&geom(1024, 1, 1024), MPS);
+            assert!(matches!(
+                read_block(
+                    &pipe2,
+                    &core2,
+                    &mut state2,
+                    &AtomicBool::new(false),
+                    &geom(1024, 1, 1024),
+                    2048,
+                    &mut bufs2
+                ),
+                BlockOutcome::Completed
+            ));
+            let (filled, dh, incomplete) = core2
+                .with_buffer(ids2[0], |b| {
+                    (
+                        b.filled_size,
+                        b.meta.unwrap().delivered_height,
+                        b.incomplete,
+                    )
+                })
+                .unwrap();
+            assert_eq!(filled, 1224);
+            assert_eq!(dh, Some(20));
+            assert!(!incomplete);
+        }
+
+        #[test]
+        fn oversized_frame_flags_larger_and_never_crosses_capacity() {
+            let payload = pattern(2048, 23);
+            let pipe = ScriptPipe::new(
+                MPS,
+                vec![
+                    MockStep::Bytes(leader(3, PAYLOAD_TYPE_IMAGE, 0xFFFF_0001, 64, 16)),
+                    MockStep::Bytes(payload[..1024].to_vec()),
+                    MockStep::Bytes(payload[1024..].to_vec()),
+                    MockStep::Bytes(trailer(3, 2048, 16)),
+                ],
+            );
+            let core = Arc::new(DsCore::new());
+            let mut backing = vec![0x5Au8; 1024 + 64];
+            let id = core
+                .announce_external(backing.as_mut_ptr().cast(), 1024, std::ptr::null_mut())
+                .expect("announce external");
+            core.queue_buffer(id).unwrap();
+            core.start_acquisition(10).unwrap();
+            // Unknown PFNC -> expected falls back to required_payload=1024,
+            // while device actually sends 2048 bytes (2 planned pieces).
+            let mut state = ReceiverState::default();
+            let mut bufs = BlockBuffers::new(&geom(1024, 1, 1024), MPS);
+            assert!(matches!(
+                read_block(
+                    &pipe,
+                    &core,
+                    &mut state,
+                    &AtomicBool::new(false),
+                    &geom(1024, 1, 1024),
+                    1024,
+                    &mut bufs
+                ),
+                BlockOutcome::Completed
+            ));
+            core.with_buffer(id, |b| {
+                assert_eq!(b.filled_size, 1024);
+                assert!(b.data_larger_than_buffer());
+                assert!(b.incomplete);
+            });
+            assert_eq!(&backing[..1024], &payload[..1024]);
+            assert!(
+                backing[1024..].iter().all(|&b| b == 0x5A),
+                "canary bytes past capacity untouched"
+            );
+        }
+
+        #[test]
+        fn too_small_head_buffer_drained_then_next_large_buffer_ok() {
+            let p1 = pattern(1024, 3);
+            let p2 = pattern(1024, 0x77);
+            let pipe = ScriptPipe::new(
+                MPS,
+                vec![
+                    MockStep::Bytes(leader(10, PAYLOAD_TYPE_IMAGE, MONO8, 32, 32)),
+                    MockStep::Bytes(p1[..512].to_vec()),
+                    MockStep::Bytes(p1[512..].to_vec()),
+                    MockStep::Bytes(trailer(10, 1024, 32)),
+                    MockStep::Bytes(leader(11, PAYLOAD_TYPE_IMAGE, MONO8, 32, 32)),
+                    MockStep::Bytes(p2.clone()),
+                    MockStep::Bytes(trailer(11, 1024, 32)),
+                ],
+            );
+            let (core, ids) = running_core(&[256, 1024]);
+            let mut state = ReceiverState::default();
+            let g = geom(1024, 1, 0);
+            let mut bufs = BlockBuffers::new(&g, MPS);
+            let stop = AtomicBool::new(false);
+            assert!(matches!(
+                read_block(&pipe, &core, &mut state, &stop, &g, 1024, &mut bufs),
+                BlockOutcome::Completed
+            ));
+            assert!(matches!(
+                read_block(&pipe, &core, &mut state, &stop, &g, 1024, &mut bufs),
+                BlockOutcome::Completed
+            ));
+            core.with_buffer(ids[0], |b| {
+                assert_eq!(b.filled_size, 0);
+                assert!(b.incomplete);
+                assert!(b.data_larger_than_buffer());
+            });
+            core.with_buffer(ids[1], |b| {
+                assert_eq!(b.filled_size, 1024);
+                assert!(!b.incomplete);
+                // SAFETY: filled_size <= b.size().
+                let got = unsafe { std::slice::from_raw_parts(b.base_ptr() as *const u8, 1024) };
+                assert_eq!(got, &p2[..]);
+            });
+            assert_eq!(state.stats.blocks_dropped_too_small, 1);
+            assert_eq!(state.stats.blocks_delivered, 1);
+        }
+
+        #[test]
+        fn unsupported_payload_drain_keeps_next_image_in_sync() {
+            let p_non = pattern(1024, 0x11);
+            let p_img = pattern(1024, 0x42);
+            let pipe = ScriptPipe::new(
+                MPS,
+                vec![
+                    MockStep::Bytes(leader(20, 0x4000, 0, 32, 32)),
+                    // Device splits the single planned 1024-byte payload
+                    // transfer into two 512-byte transactions.
+                    MockStep::Bytes(p_non[..512].to_vec()),
+                    MockStep::Bytes(p_non[512..].to_vec()),
+                    MockStep::Bytes(trailer(20, 1024, 32)),
+                    MockStep::Bytes(leader(21, PAYLOAD_TYPE_IMAGE, MONO8, 32, 32)),
+                    MockStep::Bytes(p_img.clone()),
+                    MockStep::Bytes(trailer(21, 1024, 32)),
+                ],
+            );
+            let (core, ids) = running_core(&[1024]);
+            let mut state = ReceiverState::default();
+            let g = geom(1024, 1, 0);
+            let mut bufs = BlockBuffers::new(&g, MPS);
+            let stop = AtomicBool::new(false);
+            assert!(matches!(
+                read_block(&pipe, &core, &mut state, &stop, &g, 1024, &mut bufs),
+                BlockOutcome::Completed
+            ));
+            assert_eq!(state.stats.unsupported_payload, 1);
+            assert_eq!(state.stats.blocks_delivered, 0);
+            assert!(matches!(
+                read_block(&pipe, &core, &mut state, &stop, &g, 1024, &mut bufs),
+                BlockOutcome::Completed
+            ));
+            core.with_buffer(ids[0], |b| {
+                assert_eq!(b.filled_size, 1024);
+                let got = unsafe { std::slice::from_raw_parts(b.base_ptr() as *const u8, 1024) };
+                assert_eq!(got, &p_img[..]);
+            });
+            assert_eq!(state.stats.blocks_delivered, 1);
+        }
+
+        #[test]
+        fn leader_resync_recovers_and_enforces_caps_and_io_errors() {
+            let p_img = pattern(512, 0x55);
+            // Case A: two bad leader pieces, then a valid image block.
+            let pipe = ScriptPipe::new(
+                MPS,
+                vec![
+                    MockStep::Bytes(vec![0xDE; 60]),
+                    MockStep::Bytes(vec![0x00; 1024]), // 2 pieces at 512 window
+                    MockStep::Bytes(leader(7, PAYLOAD_TYPE_IMAGE, MONO8, 16, 32)),
+                    MockStep::Bytes(p_img.clone()),
+                    MockStep::Bytes(trailer(7, 512, 32)),
+                    // Rate limit: another bad leader < 1 s after success -> Desync.
+                    MockStep::Bytes(vec![0xDE; 52]),
+                ],
+            );
+            let (core, ids) = running_core(&[512]);
+            let mut state = ReceiverState::default();
+            let g = geom(512, 1, 0);
+            let mut bufs = BlockBuffers::new(&g, MPS);
+            let stop = AtomicBool::new(false);
+            assert!(matches!(
+                read_block(&pipe, &core, &mut state, &stop, &g, 512, &mut bufs),
+                BlockOutcome::Completed
+            ));
+            assert_eq!(state.stats.resyncs, 1);
+            assert!(state.stats.malformed_leaders >= 2);
+            core.with_buffer(ids[0], |b| {
+                assert_eq!(b.filled_size, 512);
+                let got = unsafe { std::slice::from_raw_parts(b.base_ptr() as *const u8, 512) };
+                assert_eq!(got, &p_img[..]);
+            });
+            assert!(matches!(
+                read_block(&pipe, &core, &mut state, &stop, &g, 512, &mut bufs),
+                BlockOutcome::Desync("leader resync rate limited")
+            ));
+            assert_eq!(state.stats.resyncs, 1);
+
+            // Case B: continuous bad leader pieces exceed piece cap (64).
+            let many_bad: Vec<MockStep> =
+                (0..70).map(|_| MockStep::Bytes(vec![0x11; 52])).collect();
+            let pipe_b = ScriptPipe::new(MPS, many_bad);
+            let (core_b, _) = running_core(&[512]);
+            let mut state_b = ReceiverState::default();
+            let mut bufs_b = BlockBuffers::new(&g, MPS);
+            assert!(matches!(
+                read_block(&pipe_b, &core_b, &mut state_b, &stop, &g, 512, &mut bufs_b),
+                BlockOutcome::Desync(_)
+            ));
+            assert_eq!(state_b.stats.resyncs, 0);
+
+            // Case C: hard USB error during resync -> immediate Desync.
+            let pipe_c = ScriptPipe::new(
+                MPS,
+                vec![
+                    MockStep::Bytes(vec![0x11; 52]),
+                    MockStep::Error("usb disconnect"),
+                ],
+            );
+            let (core_c, _) = running_core(&[512]);
+            let mut state_c = ReceiverState::default();
+            let mut bufs_c = BlockBuffers::new(&g, MPS);
+            assert!(matches!(
+                read_block(&pipe_c, &core_c, &mut state_c, &stop, &g, 512, &mut bufs_c),
+                BlockOutcome::Desync(_)
+            ));
+            assert!(state_c.stats.io_errors >= 1);
+        }
+
+        #[test]
+        fn inter_block_idle_timeouts_wait_for_late_leader() {
+            let p = pattern(512, 0x99);
+            let mut steps: Vec<MockStep> = (0..40).map(|_| MockStep::Timeout).collect();
+            steps.push(MockStep::Bytes(leader(
+                42,
+                PAYLOAD_TYPE_IMAGE,
+                MONO8,
+                16,
+                32,
+            )));
+            steps.push(MockStep::Bytes(p.clone()));
+            steps.push(MockStep::Bytes(trailer(42, 512, 32)));
+            let pipe = ScriptPipe::new(MPS, steps).with_timeout_delay(Duration::from_millis(2));
+            let (core, ids) = running_core(&[512]);
+            let mut state = ReceiverState::default();
+            let g = geom(512, 1, 0);
+            let mut bufs = BlockBuffers::new(&g, MPS);
+            assert!(matches!(
+                read_block(
+                    &pipe,
+                    &core,
+                    &mut state,
+                    &AtomicBool::new(false),
+                    &g,
+                    512,
+                    &mut bufs
+                ),
+                BlockOutcome::Completed
+            ));
+            assert_eq!(state.stats.blocks_delivered, 1);
+            assert_eq!(core.with_buffer(ids[0], |b| b.filled_size), Some(512));
+        }
+
+        #[test]
+        #[cfg(windows)]
+        fn on_receiver_fatal_aborts_all_queues_and_disables_sirm() {
+            use crate::usbio::mock::MockGenCp;
+            use crate::usbio::UsbPipe;
+            use gentl_core::event_queue::WaitResult;
+            use gentl_core::types::EVENT_NEW_BUFFER;
+
+            let ctrl = MockGenCp::new();
+            let sirm_addr = 0x10_000;
+            ctrl.set_reg(sirm_addr + sirm::SI_CONTROL, 1);
+            let stream_pipe: Arc<dyn UsbPipe> = Arc::new(ScriptPipe::new(MPS, vec![]));
+            let device =
+                crate::cti::make_test_device(ctrl.clone(), Some(stream_pipe.clone()), None, None);
+            let ds = U3vDataStream::for_test(&device, stream_pipe, 512);
+            ds.core.start_acquisition(10).unwrap();
+            let ev = ds.register_event(EVENT_NEW_BUFFER).expect("event");
+            // A second registered event object to prove abort_all hits all.
+            let ev2 = Arc::new(EventModule {
+                source: Arc::downgrade(&ds),
+                event_type: 999,
+                queue: Arc::new(EventQueue::new()),
+            });
+            ds.events.lock().unwrap().insert(999, ev2.clone());
+
+            // Even when the control client is currently busy, try_lock never
+            // blocks and still aborts queues / aborts engine.
+            let guard = device.client.lock().unwrap();
+            ds.on_receiver_fatal();
+            drop(guard);
+            assert!(matches!(ev.queue.wait(Duration::ZERO), WaitResult::Killed));
+            assert!(matches!(ev2.queue.wait(Duration::ZERO), WaitResult::Killed));
+            assert!(!ds.core.is_grabbing());
+
+            // When client lock is free, SI_CONTROL=0 is written best-effort.
+            ctrl.set_reg(sirm_addr + sirm::SI_CONTROL, 1);
+            ds.on_receiver_fatal();
+            assert_eq!(ctrl.reg(sirm_addr + sirm::SI_CONTROL), 0);
+            assert!(matches!(ev.queue.wait(Duration::ZERO), WaitResult::Killed));
+        }
     }
 }

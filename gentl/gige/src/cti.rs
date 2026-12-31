@@ -123,8 +123,18 @@ pub struct GevDevice {
     /// usable `PayloadSize` feature, so the size stays unknown until the
     /// first GVSP leader.
     pub payload_reg: Mutex<Option<Option<crate::payload::PayloadReg>>>,
-    pub stop_heartbeat: Arc<AtomicBool>,
+    /// Sending on or dropping this sender wakes the heartbeat's
+    /// `recv_timeout` immediately so `close` never waits out `period`.
+    pub hb_stop_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     pub heartbeat_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Set when close begins; heartbeat never triggers control loss after.
+    pub stopping: AtomicBool,
+    /// Set once when CCP ownership is lost (CCP bits cleared or repeated
+    /// CCP read failures); DSStartAcquisition / DevOpenDataStream deny.
+    pub control_lost: AtomicBool,
+    /// Weak references to opened data streams so heartbeat loss can abort
+    /// their engines and event queues without keeping streams alive.
+    pub live_streams: Mutex<Vec<Weak<GevDataStream>>>,
     /// Stream IDs with a live `DS_HANDLE`; guards `DevOpenDataStream`
     /// (GenTL 1.6 §6.3.4.6: a second open of the same ID is
     /// GC_ERR_RESOURCE_IN_USE).

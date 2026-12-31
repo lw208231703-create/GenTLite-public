@@ -42,21 +42,27 @@ pub const PFNC_YUV422_8: u32 = 0x0210_0032;
 /// entire generated table. (Planar entries size as one total payload here;
 /// their GenTL *presentation* needs parts, v1.5, not implemented.)
 pub fn is_supported(pfnc: u32) -> bool {
-    crate::pixfmt_table::FORMATS.iter().any(|(_, v, _, _)| *v == pfnc)
+    find_format(pfnc).is_some()
+}
+
+fn find_format(pfnc: u32) -> Option<&'static (&'static str, u32, u8, bool)> {
+    crate::pixfmt_table::FORMATS
+        .binary_search_by_key(&pfnc, |(_, v, _, _)| *v)
+        .ok()
+        .map(|i| &crate::pixfmt_table::FORMATS[i])
 }
 
 /// Bytes per pixel on the wire. Packed formats return fractional values
 /// (`Mono10p` = 1.25, `Mono12p` = 1.5). `None` if the format is not
 /// supported by this producer.
 pub fn bytes_per_pixel(pfnc: u32) -> Option<f32> {
-    let (_, _, bits, _) = crate::pixfmt_table::FORMATS.iter().find(|(_, v, _, _)| *v == pfnc)?;
+    let (_, _, bits, _) = find_format(pfnc)?;
     Some(f32::from(*bits) / 8.0)
 }
 
 /// One image row in bytes (no padding), integer-exact for any width.
 fn stride_bytes(pfnc: u32, width: u32) -> Option<usize> {
-    let (_, _, bits, _) =
-        crate::pixfmt_table::FORMATS.iter().find(|(_, v, _, _)| *v == pfnc)?;
+    let (_, _, bits, _) = find_format(pfnc)?;
     let w = u64::from(width);
     // Pixels are bit-packed within a row; each row starts on a byte
     // boundary (SFNC), so per-row size is ceil(w * bits / 8).
@@ -136,7 +142,7 @@ mod tests {
         assert_eq!(payload_size(PFNC_MONO10P, 4, 1), Some(5)); // 40 bits = 5 B
         assert_eq!(payload_size(PFNC_MONO10P, 1, 1), Some(2)); // 10 bits -> 2 B
         assert_eq!(payload_size(PFNC_MONO10P, 7, 3), Some(9 * 3)); // 70 bits -> 9 B/row
-        // Packed Mono12p: ceil(width * 12 / 8) per row.
+                                                                   // Packed Mono12p: ceil(width * 12 / 8) per row.
         assert_eq!(payload_size(PFNC_MONO12P, 2, 1), Some(3)); // 24 bits = 3 B
         assert_eq!(payload_size(PFNC_MONO12P, 3, 2), Some(5 * 2)); // 36 bits -> 5 B/row
         assert_eq!(payload_size(0xDEAD_BEEF, 3, 2), None);
@@ -165,7 +171,11 @@ mod table_tests {
 
     #[test]
     fn table_covers_full_pfnc_range() {
-        assert!(FORMATS.len() >= 250, "PFNC 2.4 defines ~250 formats, got {}", FORMATS.len());
+        assert!(
+            FORMATS.len() >= 250,
+            "PFNC 2.4 defines ~250 formats, got {}",
+            FORMATS.len()
+        );
     }
 
     #[test]
@@ -174,9 +184,9 @@ mod table_tests {
         assert_eq!(payload_size(PFNC_MONO10P, 4, 1), Some(5));
         // RGB/BGR
         assert_eq!(payload_size(0x0218_0015, 3, 2), Some(18)); // BGR8
-        // 10-bit RGB packed (RGB10p = 30 bits/px)
+                                                               // 10-bit RGB packed (RGB10p = 30 bits/px)
         assert_eq!(payload_size(0x021E_005C, 4, 1), Some(15)); // RGB10p, ceil(4*30/8)
-        // Coord3D ABC 32f (96 bits/px total across 3 planes)
+                                                               // Coord3D ABC 32f (96 bits/px total across 3 planes)
         assert_eq!(payload_size(0x0260_00C0, 10, 2), Some(240));
         // YCbCr420 semiplanar (12 bits/px total)
         assert_eq!(payload_size(0x020C_0112, 4, 2), Some(12)); // 2 rows * ceil(4*12/8)
@@ -185,7 +195,33 @@ mod table_tests {
     #[test]
     fn planar_formats_flagged() {
         let planar: Vec<_> = FORMATS.iter().filter(|(_, _, _, p)| *p).collect();
-        assert!(planar.len() >= 15, "expected planar entries (Coord3D_*/YCbCr*_Semiplanar)");
-        assert!(planar.iter().all(|(n, _, _, _)| n.contains("Planar") || n.contains("Semiplanar")));
+        assert!(
+            planar.len() >= 15,
+            "expected planar entries (Coord3D_*/YCbCr*_Semiplanar)"
+        );
+        assert!(planar
+            .iter()
+            .all(|(n, _, _, _)| n.contains("Planar") || n.contains("Semiplanar")));
+    }
+
+    #[test]
+    fn table_sorted_and_binary_search_hits_every_entry() {
+        assert!(
+            FORMATS.windows(2).all(|w| w[0].1 <= w[1].1),
+            "FORMATS sorted by PFNC"
+        );
+        for (name, value, bits, _) in FORMATS {
+            assert!(
+                is_supported(*value),
+                "{name} must be found by binary search"
+            );
+            assert_eq!(
+                bytes_per_pixel(*value),
+                Some(f32::from(*bits) / 8.0),
+                "{name}"
+            );
+        }
+        assert!(find_format(0).is_none());
+        assert!(find_format(u32::MAX).is_none());
     }
 }

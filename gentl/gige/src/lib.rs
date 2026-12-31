@@ -165,9 +165,10 @@ const EVENT_NUM_FIRED: EventInfoCmd = 2;
 const EVENT_SIZE_MAX: EventInfoCmd = 3;
 const EVENT_INFO_DATA_SIZE_MAX: EventInfoCmd = 4;
 
-// GenTL 1.6 PAYLOADTYPE_INFO_IDS / PIXELFORMAT_NAMESPACE_IDS.
+// GenTL 1.6 PAYLOADTYPE_INFO_IDS / PIXELFORMAT_NAMESPACE_IDS (§6.4.4.6):
+// BUFFER_INFO_PIXELFORMAT reports a PFNC 32-bit value.
 const PAYLOAD_TYPE_IMAGE: usize = 1;
-const PIXELFORMAT_NAMESPACE_GEV: u64 = 1;
+const PIXELFORMAT_NAMESPACE_PFNC_32BIT: u64 = 4;
 const PIXELENDIANNESS_LITTLE: i32 = 1;
 
 // DEVICE_ACCESS_STATUS_LIST (GenTL.h).
@@ -183,8 +184,10 @@ const URL_INFO_URL: UrlInfoCmd = 0;
 const URL_INFO_FILE_REGISTER_ADDRESS: UrlInfoCmd = 7;
 const URL_INFO_FILE_SIZE: UrlInfoCmd = 8;
 const URL_INFO_SCHEME: UrlInfoCmd = 9;
-/// The GenTLite XML is read from the device's register map.
+/// URL_SCHEME_IDS (§6.4.5.3 / URL_SCHEME_IDS in GenTL.h).
 const URL_SCHEME_LOCAL: i32 = 0;
+const URL_SCHEME_HTTP: i32 = 1;
+const URL_SCHEME_FILE: i32 = 2;
 const SEGMENT_INFO_BASE: SegmentInfoCmd = 0;
 const SEGMENT_INFO_SIZE: SegmentInfoCmd = 1;
 const SEGMENT_INFO_IS_INCOMPLETE: SegmentInfoCmd = 2;
@@ -1305,6 +1308,10 @@ pub extern "C" fn DevOpenDataStream(
         Ok(d) => d,
         Err(e) => return e,
     };
+    if device.control_lost.load(Ordering::SeqCst) {
+        set_error(GC_ERR_ACCESS_DENIED, "device control channel ownership lost");
+        return GC_ERR_ACCESS_DENIED;
+    }
     match device.read_reg(u64::from(registers::NUM_STREAM_CHANNELS)) {
         Ok(0) => return not_implemented("no data stream on this device"),
         Ok(_) => {}
@@ -1607,6 +1614,12 @@ pub extern "C" fn DSStartAcquisition(
         Ok(d) => d,
         Err(e) => return e,
     };
+    if let Some(device) = ds.parent.upgrade() {
+        if device.control_lost.load(Ordering::SeqCst) {
+            set_error(GC_ERR_ACCESS_DENIED, "device control channel ownership lost");
+            return GC_ERR_ACCESS_DENIED;
+        }
+    }
     if let Err(e) = ds.core.start_acquisition(i_num_to_acquire) {
         return fail(e);
     }
@@ -1680,6 +1693,7 @@ struct BufferSnapshot {
     incomplete: bool,
     meta: Option<ds_core::FrameMeta>,
     block_id: u64,
+    data_larger_than_buffer: bool,
 }
 
 #[cfg_attr(feature = "cti-exports", no_mangle)]
@@ -1715,6 +1729,7 @@ pub extern "C" fn DSGetBufferInfo(
         incomplete: b.incomplete,
         meta: b.meta,
         block_id: b.block_id,
+        data_larger_than_buffer: b.data_larger_than_buffer(),
     }) {
         Some(s) => s,
         None => return fail(GentlError::InvalidHandle),
@@ -1833,7 +1848,7 @@ pub extern "C" fn DSGetBufferInfo(
                 Err(e) => fail(e),
             },
             BUFFER_INFO_PIXELFORMAT_NAMESPACE => {
-                let v = PIXELFORMAT_NAMESPACE_GEV;
+                let v = PIXELFORMAT_NAMESPACE_PFNC_32BIT;
                 info_value(pi_type, INFO_DATATYPE_UINT64, p_buffer, pi_size, &v)
             }
             BUFFER_INFO_DELIVERED_IMAGEHEIGHT => match need_meta(&snap) {
@@ -1879,7 +1894,7 @@ pub extern "C" fn DSGetBufferInfo(
                 _ => fail(GentlError::NotAvailable),
             },
             BUFFER_INFO_DATA_LARGER_THAN_BUFFER => {
-                let v: u8 = 0;
+                let v: u8 = u8::from(snap.data_larger_than_buffer);
                 info_value(pi_type, INFO_DATATYPE_BOOL8, p_buffer, pi_size, &v)
             }
             BUFFER_INFO_CONTAINS_CHUNKDATA => {
@@ -1932,6 +1947,7 @@ pub extern "C" fn DSGetBufferChunkData(
             incomplete: b.incomplete,
             meta: b.meta,
             block_id: b.block_id,
+            data_larger_than_buffer: b.data_larger_than_buffer(),
         }) {
             Some(s) => s,
             None => return fail(GentlError::InvalidHandle),
@@ -2010,15 +2026,15 @@ pub extern "C" fn GCRegisterEvent(
         return fail(GentlError::InvalidParameter("phEvent"));
     }
     unsafe { *ph_event = ptr::null_mut() };
-    if i_event_id == EVENT_REMOTE_DEVICE {
-        // GenTL 1.6 §6.3.7.1: device-level GenApi events arrive over the
-        // GigE Vision message channel (§12/§17).
-        let device = match unsafe { from_handle::<GevDevice>(h_event_src) } {
-            Ok(d) => d,
-            Err(_) => return not_implemented("GCRegisterEvent: event source module"),
-        };
+    // GenTL 1.6 §6.3.7.6: a valid module that does not implement the given
+    // (or module-invalid) event type returns NOT_IMPLEMENTED; a handle that
+    // is not a valid instantiated event-source module returns INVALID_HANDLE.
+    if let Ok(device) = unsafe { from_handle::<GevDevice>(h_event_src) } {
         if let Err(e) = parent_alive(&device.parent) {
             return e;
+        }
+        if i_event_id != EVENT_REMOTE_DEVICE {
+            return not_implemented("GCRegisterEvent: event type on Device");
         }
         let camera_ip = std::net::Ipv4Addr::from(device.discovery.current_ip);
         let module = match device.events.register(&device.client, camera_ip, i_event_id) {
@@ -2028,52 +2044,46 @@ pub extern "C" fn GCRegisterEvent(
         unsafe { *ph_event = to_handle_child(module, h_event_src) };
         return GC_ERR_SUCCESS;
     }
-    // Only data stream modules carry events in this producer.
-    let ds = match unsafe { from_handle::<GevDataStream>(h_event_src) } {
-        Ok(d) => d,
-        Err(_) => return not_implemented("GCRegisterEvent: event source module"),
-    };
-    if let Err(e) = parent_alive(&ds.parent) {
-        return e;
+    if let Ok(ds) = unsafe { from_handle::<GevDataStream>(h_event_src) } {
+        if let Err(e) = parent_alive(&ds.parent) {
+            return e;
+        }
+        if i_event_id != EVENT_NEW_BUFFER {
+            return not_implemented("event type");
+        }
+        let module = match ds.register_event(i_event_id) {
+            Ok(m) => m,
+            Err(e) => return fail(e),
+        };
+        unsafe { *ph_event = to_handle_child(module, h_event_src) };
+        return GC_ERR_SUCCESS;
     }
-    if i_event_id != EVENT_NEW_BUFFER {
-        // No other event type is implemented (§6.3.7.6: NOT_IMPLEMENTED
-        // also covers event types not valid for the module).
-        return not_implemented("event type");
-    }
-    let module = match ds.register_event(i_event_id) {
-        Ok(m) => m,
-        Err(e) => return fail(e),
-    };
-    unsafe { *ph_event = to_handle_child(module, h_event_src) };
-    GC_ERR_SUCCESS
+    fail(GentlError::InvalidHandle)
     })
 }
 
 #[cfg_attr(feature = "cti-exports", no_mangle)]
 pub extern "C" fn GCUnregisterEvent(h_event_src: EventSrcHandle, i_event_id: EventType) -> GCError {
     guard(|| {
-    if i_event_id == EVENT_REMOTE_DEVICE {
-        let device = match unsafe { from_handle::<GevDevice>(h_event_src) } {
-            Ok(d) => d,
-            Err(_) => return fail(GentlError::InvalidHandle),
-        };
+    if let Ok(device) = unsafe { from_handle::<GevDevice>(h_event_src) } {
+        if i_event_id != EVENT_REMOTE_DEVICE {
+            return not_implemented("GCUnregisterEvent: event type on Device");
+        }
         return match device.events.unregister(&device.client, i_event_id) {
             Ok(()) => GC_ERR_SUCCESS,
             Err(e) => fail(e),
         };
     }
-    let ds = match unsafe { from_handle::<GevDataStream>(h_event_src) } {
-        Ok(d) => d,
-        Err(_) => return not_implemented("GCUnregisterEvent: event source module"),
-    };
-    if i_event_id != EVENT_NEW_BUFFER {
-        return not_implemented("event type");
+    if let Ok(ds) = unsafe { from_handle::<GevDataStream>(h_event_src) } {
+        if i_event_id != EVENT_NEW_BUFFER {
+            return not_implemented("event type");
+        }
+        return match ds.unregister_event(i_event_id) {
+            Ok(()) => GC_ERR_SUCCESS,
+            Err(e) => fail(e),
+        };
     }
-    match ds.unregister_event(i_event_id) {
-        Ok(()) => GC_ERR_SUCCESS,
-        Err(e) => fail(e),
-    }
+    fail(GentlError::InvalidHandle)
     })
 }
 
@@ -2122,7 +2132,10 @@ pub extern "C" fn EventGetData(
         }
         return GC_ERR_SUCCESS;
     }
-    let ev = module!(h_event, EventModule);
+    let ev = match unsafe { from_handle::<EventModule>(h_event) } {
+        Ok(ev) => ev,
+        Err(e) => return fail(e),
+    };
     if ev.queue.is_dead() {
         return fail(GentlError::InvalidHandle);
     }
@@ -2224,7 +2237,10 @@ pub extern "C" fn EventGetInfo(
             };
         }
     }
-    let ev = module!(h_event, EventModule);
+    let ev = match unsafe { from_handle::<EventModule>(h_event) } {
+        Ok(ev) => ev,
+        Err(e) => return fail(e),
+    };
     if ev.queue.is_dead() {
         return fail(GentlError::InvalidHandle);
     }
@@ -2269,7 +2285,10 @@ pub extern "C" fn EventFlush(h_event: EventHandle) -> GCError {
         ev.queue.flush();
         return GC_ERR_SUCCESS;
     }
-    let ev = module!(h_event, EventModule);
+    let ev = match unsafe { from_handle::<EventModule>(h_event) } {
+        Ok(ev) => ev,
+        Err(e) => return fail(e),
+    };
     if ev.queue.is_dead() {
         return fail(GentlError::InvalidHandle);
     }
@@ -2295,7 +2314,10 @@ pub extern "C" fn EventKill(h_event: EventHandle) -> GCError {
         ev.queue.kill_one();
         return GC_ERR_SUCCESS;
     }
-    let ev = module!(h_event, EventModule);
+    let ev = match unsafe { from_handle::<EventModule>(h_event) } {
+        Ok(ev) => ev,
+        Err(e) => return fail(e),
+    };
     if ev.queue.is_dead() {
         return fail(GentlError::InvalidHandle);
     }
@@ -2531,11 +2553,19 @@ pub extern "C" fn EventGetDataInfo(
         if e != GC_ERR_SUCCESS {
             return e;
         }
-        // Only device events carry event data; EVENT_NEW_BUFFER is a fixed
-        // GenTL structure and defines no EVENT_DATA_INFO commands.
+        // Only device events carry transport event data; EVENT_NEW_BUFFER
+        // is a valid event object without EVENT_DATA_INFO (NOT_IMPLEMENTED),
+        // whereas a non-event handle is INVALID_HANDLE (§6.3.7.3).
         let event_module = match unsafe { from_handle::<DeviceEventModule>(h_event) } {
             Ok(ev) => ev,
-            Err(_) => return not_implemented("EventGetDataInfo: event type"),
+            Err(_) => {
+                return match unsafe { from_handle::<EventModule>(h_event) } {
+                    Ok(ev) if !ev.queue.is_dead() => {
+                        not_implemented("EventGetDataInfo: event type")
+                    }
+                    _ => fail(GentlError::InvalidHandle),
+                };
+            }
         };
         if event_module.queue.is_dead() {
             return fail(GentlError::InvalidHandle);
@@ -2593,8 +2623,8 @@ pub extern "C" fn EventGetDataInfo(
 
 /* GenTL v1.1 */
 
-/// URL module: the GenTLite device description is exactly one URL — the
-/// First URL bootstrap register (`local:` XML slot, §14.1.1).
+/// URL module (§6.3.6.3/§6.3.6.4): bootstrap First URL plus Second URL
+/// (0x0400, §14.1.1) when it holds a non-empty string.
 #[cfg_attr(feature = "cti-exports", no_mangle)]
 pub extern "C" fn GCGetNumPortURLs(h_port: PortHandle, pi_num_urls: *mut u32) -> GCError {
     guard(|| {
@@ -2602,8 +2632,12 @@ pub extern "C" fn GCGetNumPortURLs(h_port: PortHandle, pi_num_urls: *mut u32) ->
             return fail(GentlError::InvalidParameter("piNumURLs"));
         }
         match port_device(h_port) {
-            Ok(_) => {
-                unsafe { *pi_num_urls = 1 };
+            Ok(device) => {
+                let has_second = device
+                    .read_url_string(registers::SECOND_URL)
+                    .ok()
+                    .is_some_and(|s| !s.trim().is_empty());
+                unsafe { *pi_num_urls = if has_second { 2 } else { 1 } };
                 GC_ERR_SUCCESS
             }
             Err(e) => e,
@@ -2611,9 +2645,37 @@ pub extern "C" fn GCGetNumPortURLs(h_port: PortHandle, pi_num_urls: *mut u32) ->
     })
 }
 
-/// First URL metadata (§6.3.6.6-§6.3.6.7). The XML comes from the camera's
-/// register map, so the scheme is URL_SCHEME_LOCAL and the file register
-/// address / size come from the URL itself.
+/// `(file_register_address, file_size)` from a `local:` URL, ASCII
+/// case-insensitive scheme (GigE Vision §14.1.1 local URL format).
+fn local_url_fields(url: &str) -> Option<(u64, u64)> {
+    if !url.get(..6)?.eq_ignore_ascii_case("local:") {
+        return None;
+    }
+    let mut parts = url[6..].split(';').skip(1);
+    let hex_u64 = |s: &str| -> Option<u64> {
+        let s = s.trim();
+        let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+        u64::from_str_radix(s, 16).ok()
+    };
+    let addr = hex_u64(parts.next()?)?;
+    let size = hex_u64(parts.next()?)?;
+    Some((addr, size))
+}
+
+fn url_scheme_id(url: &str) -> i32 {
+    if url.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("local:")) {
+        URL_SCHEME_LOCAL
+    } else if url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("http:")) {
+        URL_SCHEME_HTTP
+    } else if url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:")) {
+        URL_SCHEME_FILE
+    } else {
+        URL_SCHEME_LOCAL
+    }
+}
+
+/// Port URL metadata (§6.3.6.4 / URL_INFO_CMD_LIST). `local:` scheme checks
+/// are ASCII case-insensitive and expose FILE_REGISTER_ADDRESS / FILE_SIZE.
 #[cfg_attr(feature = "cti-exports", no_mangle)]
 pub extern "C" fn GCGetPortURLInfo(
     h_port: PortHandle,
@@ -2631,49 +2693,42 @@ pub extern "C" fn GCGetPortURLInfo(
         if let Err(e) = port_device(h_port) {
             return e;
         }
-        if i_url_index != 0 {
-            return fail(GentlError::InvalidId);
-        }
-        if i_info_cmd == URL_INFO_SCHEME {
-            let scheme = URL_SCHEME_LOCAL;
-            return unsafe {
-                info_value(pi_type, INFO_DATATYPE_INT32, p_buffer, pi_size, &scheme)
-            };
-        }
+        let reg = match i_url_index {
+            0 => registers::FIRST_URL,
+            1 => registers::SECOND_URL,
+            _ => return fail(GentlError::InvalidId),
+        };
         let mut raw = [0u8; 512];
         let mut size = raw.len();
-        let r = GCReadPort(
-            h_port,
-            u64::from(registers::FIRST_URL),
-            raw.as_mut_ptr().cast(),
-            &mut size,
-        );
+        let r = GCReadPort(h_port, u64::from(reg), raw.as_mut_ptr().cast(), &mut size);
         if r != GC_ERR_SUCCESS {
             return r;
         }
         let url = unsafe { c_str(raw.as_ptr() as *const c_char) }
             .map(str::to_owned)
             .unwrap_or_default();
+        if url.is_empty() {
+            return fail(GentlError::InvalidId);
+        }
+        if i_info_cmd == URL_INFO_SCHEME {
+            let scheme = url_scheme_id(&url);
+            return unsafe {
+                info_value(pi_type, INFO_DATATYPE_INT32, p_buffer, pi_size, &scheme)
+            };
+        }
         match i_info_cmd {
             URL_INFO_URL => unsafe { info_string(pi_type, p_buffer, pi_size, &url) },
             URL_INFO_FILE_REGISTER_ADDRESS | URL_INFO_FILE_SIZE => {
-                let parsed = url.strip_prefix("local:").and_then(|rest| {
-                    let mut parts = rest.split(';').skip(1);
-                    Some((parts.next()?, parts.next()?))
-                });
-                let Some((addr_text, size_text)) = parsed else {
-                    return fail(GentlError::NotAvailable);
-                };
-                let value = if i_info_cmd == URL_INFO_FILE_REGISTER_ADDRESS {
-                    u64::from_str_radix(addr_text, 16)
-                } else {
-                    u64::from_str_radix(size_text, 16)
-                };
-                match value {
-                    Ok(v) => unsafe {
-                        info_value(pi_type, INFO_DATATYPE_UINT64, p_buffer, pi_size, &v)
-                    },
-                    Err(_) => fail(GentlError::NotAvailable),
+                match local_url_fields(&url) {
+                    Some((addr, file_size)) => {
+                        let v = if i_info_cmd == URL_INFO_FILE_REGISTER_ADDRESS {
+                            addr
+                        } else {
+                            file_size
+                        };
+                        unsafe { info_value(pi_type, INFO_DATATYPE_UINT64, p_buffer, pi_size, &v) }
+                    }
+                    None => fail(GentlError::NotAvailable),
                 }
             }
             _ => not_implemented("GCGetPortURLInfo cmd"),
@@ -2773,9 +2828,35 @@ pub extern "C" fn DSGetNumBufferParts(
     })
 }
 
-// DSGetBufferPartInfo stays NOT_IMPLEMENTED: the producer reports no parts
-// (§6.3.5.15), so a compliant consumer never calls it.
-stub!(DSGetBufferPartInfo(h_ds: DSHandle, h_buffer: BufferHandle, i_part_index: u32, i_info_cmd: BufferPartInfoCmd, pi_type: *mut InfoDataType, p_buffer: *mut core::ffi::c_void, pi_size: *mut usize));
+/// §6.3.5.16: this producer reports no parts (§6.3.5.15); invalid handles
+/// still report INVALID_HANDLE, valid part queries report NOT_IMPLEMENTED.
+#[cfg_attr(feature = "cti-exports", no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn DSGetBufferPartInfo(
+    h_ds: DSHandle,
+    h_buffer: BufferHandle,
+    i_part_index: u32,
+    i_info_cmd: BufferPartInfoCmd,
+    pi_type: *mut InfoDataType,
+    p_buffer: *mut core::ffi::c_void,
+    pi_size: *mut usize,
+) -> GCError {
+    guard(|| {
+        let e = check_info_args(pi_type, pi_size);
+        if e != GC_ERR_SUCCESS {
+            return e;
+        }
+        let ds = match ds_from(h_ds) {
+            Ok(d) => d,
+            Err(e) => return e,
+        };
+        if let Err(e) = ds_buffer_from(&ds, h_buffer) {
+            return e;
+        }
+        let _ = (i_part_index, i_info_cmd, p_buffer);
+        not_implemented("DSGetBufferPartInfo: buffer parts")
+    })
+}
 
 /* GenTL v1.6 */
 stub!(DSAnnounceCompositeBuffer(h_ds: DSHandle, i_num_segments: usize, pp_segments: *mut *mut core::ffi::c_void, pi_sizes: *mut usize, p_private: *mut core::ffi::c_void, ph_buffer: *mut BufferHandle));
@@ -2822,10 +2903,11 @@ pub extern "C" fn DSGetBufferInfoStacked(
     })
 }
 
-/// §6.3.5.18: stacked buffer-part info. The producer reports no parts
-/// (§6.3.5.15), so every entry answers NOT_IMPLEMENTED in `iResult` while
-/// the call itself succeeds.
+/// §6.3.5.18: run every requested BUFFER_PART_INFO_CMD through
+/// DSGetBufferPartInfo. Per-entry failures land in `iResult` and neither fail
+/// the call nor modify `GCGetLastError`.
 #[cfg_attr(feature = "cti-exports", no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn DSGetBufferPartInfoStacked(
     h_ds: DSHandle,
     h_buffer: BufferHandle,
@@ -2846,9 +2928,23 @@ pub extern "C" fn DSGetBufferPartInfoStacked(
                 return e;
             }
         }
-        // This producer reports no buffer parts at all (6.3.5.15/6.3.5.18):
-        // querying parts is not implemented as a whole call.
-        fail(GentlError::NotImplemented("buffer parts"))
+        let (saved_code, saved_text) = last_error();
+        for i in 0..i_num_infos {
+            let entry = unsafe { &mut *p_info_stacked.add(i) };
+            let mut size = entry.i_size;
+            entry.i_result = DSGetBufferPartInfo(
+                h_ds,
+                h_buffer,
+                entry.i_part_index,
+                entry.i_info_cmd,
+                &mut entry.i_type,
+                entry.p_buffer,
+                &mut size,
+            );
+            entry.i_size = size;
+        }
+        set_error(saved_code, &saved_text);
+        GC_ERR_SUCCESS
     })
 }
 stub!(DSGetNumFlows(h_ds: DSHandle, pi_num_flows: *mut u32));
@@ -2915,6 +3011,7 @@ pub extern "C" fn DSGetBufferSegmentInfo(
             incomplete: b.incomplete,
             meta: b.meta,
             block_id: b.block_id,
+            data_larger_than_buffer: b.data_larger_than_buffer(),
         }) {
             Some(s) => s,
             None => return fail(GentlError::InvalidHandle),
@@ -2950,6 +3047,17 @@ pub extern "C" fn DSGetBufferSegmentInfo(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_scheme_and_local_fields_are_case_insensitive() {
+        assert_eq!(url_scheme_id("LoCaL:cam.xml;1000;1f"), URL_SCHEME_LOCAL);
+        assert_eq!(url_scheme_id("HTTP://example/cam.xml"), URL_SCHEME_HTTP);
+        assert_eq!(url_scheme_id("FILE:///tmp/cam.xml"), URL_SCHEME_FILE);
+        assert_eq!(local_url_fields("LoCaL:cam.xml;0x00100000;0x2C"), Some((0x10_0000, 0x2C)));
+        assert_eq!(local_url_fields("LOCAL:cam.xml;2000;40"), Some((0x2000, 0x40)));
+        assert_eq!(local_url_fields("file:///tmp/cam.xml"), None);
+        assert_eq!(local_url_fields("local:cam.xml;zz;40"), None);
+    }
 
     #[test]
     fn write_string_size_fit_too_small_and_query() {

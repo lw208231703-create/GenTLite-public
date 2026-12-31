@@ -143,10 +143,64 @@ impl_module!(U3vDevice, ModuleType::Device, |d: &U3vDevice| {
     }
 });
 impl_module!(DevicePort, ModuleType::Port);
-impl_module!(U3vDataStream, ModuleType::DataStream, |s: &U3vDataStream| {
-    s.close();
-});
+impl_module!(
+    U3vDataStream,
+    ModuleType::DataStream,
+    |s: &U3vDataStream| {
+        s.close();
+    }
+);
 impl_module!(U3vBuffer, ModuleType::Buffer);
 impl_module!(EventModule, ModuleType::Event, |e: &EventModule| {
     e.queue.mark_dead();
 });
+
+#[cfg(all(test, windows))]
+pub(crate) fn make_test_device(
+    ctrl: std::sync::Arc<crate::usbio::mock::MockGenCp>,
+    stream_pipe: Option<std::sync::Arc<dyn crate::usbio::UsbPipe>>,
+    event_pipe: Option<std::sync::Arc<dyn crate::usbio::UsbPipe>>,
+    eirm_address: Option<u64>,
+) -> std::sync::Arc<U3vDevice> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+    let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let client = GenCpClient::new(ctrl.clone(), ctrl.clone());
+    let ctrl_dyn: std::sync::Arc<dyn crate::usbio::UsbPipe> = ctrl;
+    let ifaces = crate::usbio::InterfaceSet::for_test(
+        Some(ctrl_dyn.clone()),
+        Some(ctrl_dyn),
+        event_pipe,
+        stream_pipe.map(|s| vec![s]).unwrap_or_default(),
+    );
+    let bootstrap = Bootstrap {
+        gen_cp_version: 0x0103,
+        u3v_version: 0x0102,
+        manufacturer: "GenTLite".into(),
+        model: "MockU3V".into(),
+        family: "Test".into(),
+        device_version: "1.0".into(),
+        serial_number: "SN0".into(),
+        user_defined_name: String::new(),
+        device_capability: 0,
+        max_device_response_time_ms: 300,
+        manifest_table: 0,
+        number_of_stream_channels: 1,
+        sirm_address: Some(0x10_000),
+        sirm_length: 0x1000,
+        eirm_address,
+        max_command_transfer: 4096,
+        max_ack_transfer: 1024,
+    };
+    std::sync::Arc::new(U3vDevice {
+        id: format!("mock-u3v-{n}"),
+        identity: DeviceIdentity::default(),
+        access: DeviceAccess::Control,
+        ifaces,
+        client: std::sync::Arc::new(std::sync::Mutex::new(client)),
+        bootstrap,
+        opened_streams: std::sync::Mutex::new(std::collections::HashSet::new()),
+        events: DeviceEvents::default(),
+        parent: std::sync::Weak::new(),
+    })
+}

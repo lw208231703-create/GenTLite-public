@@ -11,8 +11,9 @@ use std::fmt::Write as _;
 use gentl_gvcp::registers as reg;
 
 use crate::regmap::{
-    REG_EXPOSURE_TIME, REG_HEIGHT, REG_PIXEL_FORMAT, REG_REVERSE_X, REG_REVERSE_Y,
-    REG_TEST_PATTERN, REG_USER_SET_LOAD, REG_USER_SET_SAVE, REG_USER_SET_SELECTOR, REG_WIDTH,
+    REG_EXPOSURE_TIME, REG_HEIGHT, REG_PAYLOAD_SIZE, REG_PIXEL_FORMAT, REG_REVERSE_X,
+    REG_REVERSE_Y, REG_TEST_PATTERN, REG_USER_SET_LOAD, REG_USER_SET_SAVE, REG_USER_SET_SELECTOR,
+    REG_WIDTH,
 };
 
 // Placeholder-style GUIDs in the same spirit as the SFNC reference file;
@@ -73,6 +74,7 @@ ProductGuid=\"{PRODUCT_GUID}\" VersionGuid=\"{VERSION_GUID}\">"
          \x20     <pFeature>Width</pFeature>\n\
          \x20     <pFeature>Height</pFeature>\n\
          \x20     <pFeature>PixelFormat</pFeature>\n\
+         \x20     <pFeature>PayloadSize</pFeature>\n\
          \x20     <pFeature>ReverseX</pFeature>\n\
          \x20     <pFeature>ReverseY</pFeature>\n\
          \x20     <pFeature>TestPattern</pFeature>\n\
@@ -148,6 +150,30 @@ ProductGuid=\"{PRODUCT_GUID}\" VersionGuid=\"{VERSION_GUID}\">"
          \x20   </Enumeration>\n",
     );
     int_reg(&mut x, "PixelFormatReg", REG_PIXEL_FORMAT);
+    int_feature(
+        &mut x,
+        "PayloadSize",
+        "Payload Size",
+        "Image payload size in bytes for the current Width, Height and PixelFormat (SFNC).",
+        "PayloadSizeReg",
+        1,
+        1_073_741_824,
+    );
+    let _ = writeln!(
+        x,
+        "    <IntReg Name=\"PayloadSizeReg\" NameSpace=\"Custom\">\n\
+         \x20     <Address>0x{addr:08X}</Address>\n\
+         \x20     <Length>4</Length>\n\
+         \x20     <AccessMode>RO</AccessMode>\n\
+         \x20     <pPort>Device</pPort>\n\
+         \x20     <pInvalidator>Width</pInvalidator>\n\
+         \x20     <pInvalidator>Height</pInvalidator>\n\
+         \x20     <pInvalidator>PixelFormat</pInvalidator>\n\
+         \x20     <Sign>Unsigned</Sign>\n\
+         \x20     <Endianess>BigEndian</Endianess>\n\
+         \x20   </IntReg>",
+        addr = REG_PAYLOAD_SIZE
+    );
 
     for (name, display, tooltip, reg_addr) in [
         (
@@ -331,6 +357,18 @@ fn int_reg(x: &mut String, name: &str, addr: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xml_exposes_read_only_payload_size_feature() {
+        let x = build_xml(1024, 768);
+        assert!(x.contains("<pFeature>PayloadSize</pFeature>"));
+        assert!(x.contains("Name=\"PayloadSize\""));
+        let pos = x.find("Name=\"PayloadSizeReg\"").expect("PayloadSizeReg");
+        let frag = &x[pos..pos + 500];
+        assert!(frag.contains(&format!("0x{REG_PAYLOAD_SIZE:08X}")));
+        assert!(frag.contains("<AccessMode>RO</AccessMode>"));
+        assert!(frag.contains("<pInvalidator>Width</pInvalidator>"));
+    }
 
     #[test]
     fn xml_is_schema_1_1_register_description() {

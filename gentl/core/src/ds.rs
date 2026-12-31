@@ -66,10 +66,23 @@ impl FrameMeta {
         if let Some(bytes) = self.payload_bytes {
             return Some(bytes);
         }
+        self.payload_bytes_for_height(self.height)
+    }
+
+    /// Payload bytes using the actual delivered row count when the frame
+    /// height varied (`delivered_height`), falling back to `height`.
+    pub fn delivered_payload_bytes(&self) -> Option<usize> {
+        match self.delivered_height {
+            Some(rows) => self.payload_bytes_for_height(rows),
+            None => self.payload_bytes(),
+        }
+    }
+
+    fn payload_bytes_for_height(&self, height: u32) -> Option<usize> {
         let stride = pixfmt::payload_size(self.pixel_format, self.width, 1)?;
         let rows = stride
             .checked_add(self.padding_x as usize)?
-            .checked_mul(self.height as usize)?;
+            .checked_mul(height as usize)?;
         let total = rows.checked_add(self.padding_y as usize)?;
         Some(total)
     }
@@ -141,6 +154,8 @@ pub struct DsBuffer {
     pub data_size: usize,
     /// `BUFFER_INFO_IS_INCOMPLETE`.
     pub incomplete: bool,
+    /// `BUFFER_INFO_DATA_LARGER_THAN_BUFFER` (GenTL 1.6 §6.4.4.4).
+    pub data_larger_than_buffer: bool,
     /// Frame metadata of the last fill, if any.
     pub meta: Option<FrameMeta>,
     /// `BUFFER_INFO_FRAMEID`: transport block id of the last fill.
@@ -164,6 +179,11 @@ impl DsBuffer {
         self.size
     }
 
+    /// `BUFFER_INFO_DATA_LARGER_THAN_BUFFER`.
+    pub fn data_larger_than_buffer(&self) -> bool {
+        self.data_larger_than_buffer
+    }
+
     /// Whether the producer allocated the memory (`DSAllocAndAnnounceBuffer`).
     pub fn is_owned(&self) -> bool {
         self.storage.is_owned()
@@ -177,6 +197,7 @@ impl DsBuffer {
         self.data_size = 0;
         self.new_data = false;
         self.incomplete = false;
+        self.data_larger_than_buffer = false;
         self.meta = None;
     }
 }
@@ -189,13 +210,15 @@ pub enum AcqQueueOp {
     InputToOutput,
     /// Output queue buffers are discarded; their event entries removed.
     OutputDiscard,
-    /// Every buffer returns to the input pool (in-flight untouched); event
-    /// entries discarded.
+    /// Every buffer returns to the input pool, including output and buffers
+    /// currently being filled (returned once their fill completes); event
+    /// entries discarded (GenTL 1.6 §6.4.4.1 `ACQ_QUEUE_ALL_TO_INPUT`).
     AllToInput,
     /// Buffers in no pool return to the input pool.
     UnqueuedToInput,
-    /// Everything leaves the pools; no buffer bound to the engine; event
-    /// entries discarded.
+    /// Everything leaves the pools, including buffers currently being filled;
+    /// no buffer bound to the engine; event entries discarded
+    /// (GenTL 1.6 §6.4.4.1 `ACQ_QUEUE_ALL_DISCARD`).
     AllDiscard,
 }
 
@@ -267,6 +290,19 @@ pub struct RevokedBuffer {
     pub user_ptr: usize,
 }
 
+struct InFlight {
+    id: u64,
+    filled: usize,
+    meta: Option<FrameMeta>,
+    discarded: bool,
+    /// `ACQ_QUEUE_ALL_TO_INPUT` arrived while `Filling`: requeue once the
+    /// transport releases the raw buffer pointer.
+    to_input: bool,
+    overflow: bool,
+    /// `frame_progress` was called (distinguishes recorded `filled == 0`).
+    progressed: bool,
+}
+
 #[derive(Default)]
 struct Pool {
     /// Announcement order; the index space of `DSGetBufferID`. Revoking a
@@ -276,9 +312,9 @@ struct Pool {
     input: VecDeque<u64>,
     /// Output queue, FIFO delivery order.
     output: VecDeque<u64>,
-    /// Buffer reservations in flight: token -> buffer id. Several may be
-    /// live at once (one per transport channel of this DataStream).
-    in_flight: HashMap<u64, u64>,
+    /// Buffer reservations in flight: token -> reservation progress. Several
+    /// may be live at once (one per transport channel of this DataStream).
+    in_flight: HashMap<u64, InFlight>,
     /// Next reservation token (never reused).
     next_token: u64,
     next_id: u64,
@@ -424,6 +460,7 @@ impl DsCore {
             filled_size: 0,
             data_size: 0,
             incomplete: false,
+            data_larger_than_buffer: false,
             meta: None,
             block_id: 0,
             storage,
@@ -438,6 +475,24 @@ impl DsCore {
 
     pub fn expected_payload_size(&self) -> usize {
         *self.expected_payload.lock().unwrap()
+    }
+
+    /// Record receiver write progress for an in-flight frame (used by
+    /// zero-copy delivery and incomplete-frame reporting, GenTL 1.6 §6.4.4.4).
+    pub fn frame_progress(&self, token: u64, filled: usize, meta: Option<FrameMeta>) {
+        let mut p = self.lock_pool();
+        let Some(id) = p.in_flight.get(&token).map(|f| f.id) else {
+            return;
+        };
+        let size = p.find(id).map_or(0, |b| b.size());
+        if let Some(f) = p.in_flight.get_mut(&token) {
+            f.filled = filled;
+            if meta.is_some() {
+                f.meta = meta;
+            }
+            f.overflow |= filled > size;
+            f.progressed = true;
+        }
     }
 
     // -- event registration (called by the GenTL boundary) ----------------
@@ -572,6 +627,13 @@ impl DsCore {
                 }
             }
             AcqQueueOp::AllToInput => {
+                // GenTL 1.6 §6.4.4.1: ALL_TO_INPUT includes buffers currently
+                // being filled. Keep them `Filling` until the transport stops
+                // writing the raw pointer (revoke stays `Busy`), then return
+                // them to the input pool without delivering stale data.
+                for f in p.in_flight.values_mut() {
+                    f.to_input = true;
+                }
                 let mut moved = p.drain_matching(BufferState::Filled, BufferState::Queued);
                 moved.extend(p.drain_matching(BufferState::Announced, BufferState::Queued));
                 p.requeue_into_input(moved);
@@ -585,8 +647,24 @@ impl DsCore {
                 p.requeue_into_input(moved);
             }
             AcqQueueOp::AllDiscard => {
-                p.drain_matching(BufferState::Queued, BufferState::Announced);
-                p.drain_matching(BufferState::Filled, BufferState::Announced);
+                // GenTL 1.6 §6.4.4.1: ALL_DISCARD also unbinds Filling buffers.
+                // Keep state `Filling` until on_frame/abort_frame releases the
+                // reservation so a late write never races with reuse/free.
+                for f in p.in_flight.values_mut() {
+                    f.discarded = true;
+                }
+                for id in p.drain_matching(BufferState::Queued, BufferState::Announced) {
+                    if let Some(b) = p.find_mut(id) {
+                        b.reset_for_queue();
+                        b.state = BufferState::Announced;
+                    }
+                }
+                for id in p.drain_matching(BufferState::Filled, BufferState::Announced) {
+                    if let Some(b) = p.find_mut(id) {
+                        b.reset_for_queue();
+                        b.state = BufferState::Announced;
+                    }
+                }
                 p.input.clear();
                 p.output.clear();
                 drop(p);
@@ -724,8 +802,24 @@ impl FrameSink for DsCore {
         };
         let size = p.find(id).expect("input pool id").size();
         if size < payload_size {
-            // Leave the too-small buffer at the head; every frame of this
-            // configuration would overflow it.
+            // GenTL 1.6 §5.2.1: deliver a too-small buffer flagged incomplete
+            // instead of leaving it at the head to stall every later buffer.
+            p.input.pop_front();
+            {
+                let b = p.find_mut(id).expect("input pool id");
+                b.state = BufferState::Filled;
+                b.incomplete = true;
+                b.data_larger_than_buffer = true;
+                b.filled_size = 0;
+                b.data_size = payload_size;
+                b.new_data = true;
+                b.meta = None;
+                b.block_id = 0;
+            }
+            p.output.push_back(id);
+            drop(p);
+            self.record_delivery();
+            self.push_event(id);
             return Err(FrameError::TooSmall);
         }
         p.input.pop_front();
@@ -733,11 +827,23 @@ impl FrameSink for DsCore {
             let b = p.find_mut(id).expect("input pool id");
             b.state = BufferState::Filling;
             b.incomplete = false;
+            b.data_larger_than_buffer = false;
             (b.base_ptr() as *mut u8, b.size())
         };
         p.next_token += 1;
         let token = p.next_token;
-        p.in_flight.insert(token, id);
+        p.in_flight.insert(
+            token,
+            InFlight {
+                id,
+                filled: 0,
+                meta: None,
+                discarded: false,
+                to_input: false,
+                overflow: false,
+                progressed: false,
+            },
+        );
         self.acq.lock().unwrap().started_buffers += 1;
         Ok(FrameTarget {
             token,
@@ -749,12 +855,26 @@ impl FrameSink for DsCore {
 
     fn on_frame(&self, token: u64, block_id: u64, meta: FrameMeta, data: &[u8]) -> Option<u64> {
         let mut p = self.lock_pool();
-        let id = p.in_flight.remove(&token)?;
+        let inflight = p.in_flight.remove(&token)?;
+        let id = inflight.id;
+        if inflight.discarded || inflight.to_input {
+            // Released after ALL_DISCARD / ALL_TO_INPUT: never resurrect into
+            // the output queue or fire EVENT_NEW_BUFFER.
+            let b = p.find_mut(id)?;
+            b.reset_for_queue();
+            if inflight.discarded {
+                b.state = BufferState::Announced;
+            } else {
+                p.input.push_back(id);
+            }
+            return None;
+        }
         let b = p.find_mut(id)?;
+        b.data_larger_than_buffer = false;
         if !data.is_empty() {
             if data.len() > b.size() {
-                // Oversized frame: keep the buffer, requeue, drop the frame.
-                b.state = BufferState::Queued;
+                // Oversized copy-path frame: requeue the buffer, drop the data.
+                b.reset_for_queue();
                 p.input.push_back(id);
                 return None;
             }
@@ -764,13 +884,24 @@ impl FrameSink for DsCore {
                 std::ptr::copy_nonoverlapping(data.as_ptr(), b.base_ptr() as *mut u8, data.len());
             }
             b.filled_size = data.len();
+            b.data_size = b.filled_size;
+        } else if inflight.progressed {
+            let intended = meta
+                .payload_bytes()
+                .unwrap_or(inflight.filled)
+                .max(inflight.filled);
+            b.filled_size = intended.min(b.size());
+            b.data_size = intended.max(b.filled_size);
+            b.data_larger_than_buffer =
+                inflight.overflow || inflight.filled > b.size() || intended > b.size();
+            if b.data_larger_than_buffer {
+                b.incomplete = true;
+            }
         } else {
-            // Zero-copy path: the transport wrote the payload; the byte
-            // count is defined by the frame metadata.
+            // Zero-copy path without progress callback: byte count from metadata.
             b.filled_size = meta.payload_bytes().unwrap_or(0).min(b.size());
+            b.data_size = b.filled_size;
         }
-        // A complete frame: the intended and filled sizes coincide.
-        b.data_size = b.filled_size;
         b.state = BufferState::Filled;
         b.new_data = true;
         b.meta = Some(meta);
@@ -783,17 +914,33 @@ impl FrameSink for DsCore {
     }
 
     fn abort_frame(&self, token: u64, incomplete_to_output: bool) {
+        // Read before taking `pool` to keep a consistent lock order.
+        let expected = self.expected_payload_size();
         let mut p = self.lock_pool();
-        let Some(id) = p.in_flight.remove(&token) else {
+        let Some(inflight) = p.in_flight.remove(&token) else {
             return;
         };
+        let id = inflight.id;
         let b = p.find_mut(id).expect("in-flight id");
-        if incomplete_to_output {
-            // DATA_SIZE keeps the original complete size (including the lost
-            // parts) while SIZE_FILLED stays the number of bytes actually
-            // received. Expected size was recorded when the block's leader
-            // was parsed (STREAM_INFO_PAYLOAD_SIZE bookkeeping).
-            b.data_size = self.expected_payload_size();
+        if inflight.discarded {
+            b.reset_for_queue();
+            b.state = BufferState::Announced;
+        } else if inflight.to_input {
+            b.reset_for_queue();
+            p.input.push_back(id);
+        } else if incomplete_to_output {
+            // GenTL 1.6 §6.4.4.4: SIZE_FILLED = bytes written; DATA_SIZE = full
+            // intended size including lost parts; incomplete frame carries no
+            // complete-chunk region declaration.
+            b.filled_size = inflight.filled.min(b.size());
+            b.data_size = expected.max(b.filled_size);
+            b.data_larger_than_buffer = inflight.overflow;
+            let filled = b.filled_size;
+            b.meta = inflight.meta.map(|mut m| {
+                m.payload_bytes = Some(filled);
+                m.chunk = None;
+                m
+            });
             b.state = BufferState::Filled;
             b.new_data = true;
             b.incomplete = true;
@@ -880,7 +1027,10 @@ mod tests {
         ));
         // Unknown id.
         assert!(matches!(core.revoke(999), Err(GentlError::InvalidHandle)));
-        assert!(matches!(core.queue_buffer(999), Err(GentlError::InvalidHandle)));
+        assert!(matches!(
+            core.queue_buffer(999),
+            Err(GentlError::InvalidHandle)
+        ));
     }
 
     #[test]
@@ -936,7 +1086,8 @@ mod tests {
             assert_eq!(b.user_ptr(), 0xABCDusize as *mut c_void);
             let mem = unsafe { std::slice::from_raw_parts(b.base_ptr() as *const u8, 12) };
             assert_eq!(mem, &data);
-        }).unwrap();
+        })
+        .unwrap();
 
         // Event entry pushed, correlated with the buffer id.
         match q.wait(SHORT) {
@@ -964,7 +1115,8 @@ mod tests {
             assert!(b.new_data);
             let mem = unsafe { std::slice::from_raw_parts(b.base_ptr() as *const u8, 12) };
             assert!(mem.iter().all(|&x| x == 0x11));
-        }).unwrap();
+        })
+        .unwrap();
     }
 
     #[test]
@@ -972,7 +1124,7 @@ mod tests {
         let core = DsCore::new();
         // Not acquiring.
         assert_eq!(core.begin_frame(4), Err(FrameError::NotAcquiring));
-        core.start_acquisition(1).unwrap();
+        core.start_acquisition(2).unwrap();
         // Queue empty.
         assert_eq!(core.begin_frame(4), Err(FrameError::QueueEmpty));
         assert_eq!(core.num_underrun(), 1);
@@ -984,8 +1136,8 @@ mod tests {
         assert_eq!(core.begin_frame(8), Err(FrameError::TooSmall));
         assert_eq!(core.num_underrun(), 1, "too-small is not an underrun");
 
-        // Take the big buffer out of the pool first (FIFO behind the small
-        // head means TooSmall again; drop the small one and requeue big).
+        // Too-small buffer was delivered (delivery #1 of 2); drop it from
+        // output via AllDiscard and reserve the next two buffers.
         core.flush(AcqQueueOp::AllDiscard).unwrap();
         core.revoke(small).unwrap();
         core.queue_buffer(big).unwrap();
@@ -998,7 +1150,7 @@ mod tests {
         let t2 = core.begin_frame(8).expect("second concurrent reservation");
         assert_ne!(t.token, t2.token);
         core.on_frame(t2.token, 1, meta(), &[]);
-        // num_to_acquire=1 reached -> auto-stop.
+        // num_to_acquire=2 reached (too-small + this frame) -> auto-stop.
         assert!(!core.is_grabbing());
         // ...but an already reserved token still completes normally.
         core.on_frame(t.token, 2, meta(), &[]);
@@ -1006,10 +1158,7 @@ mod tests {
         assert_eq!(core.begin_frame(4), Err(FrameError::NotAcquiring));
         // DSStopAcquisition is still valid and required.
         core.stop_acquisition().unwrap();
-        assert_eq!(
-            core.stop_acquisition(),
-            Err(GentlError::ResourceInUse)
-        );
+        assert_eq!(core.stop_acquisition(), Err(GentlError::ResourceInUse));
     }
 
     #[test]
@@ -1036,7 +1185,8 @@ mod tests {
             assert_eq!(b.state, BufferState::Filled);
             assert!(b.incomplete);
             assert_eq!(b.data_size, 64, "DATA_SIZE is the original frame size");
-        }).unwrap();
+        })
+        .unwrap();
         // Abort with nothing in flight is a no-op.
         core.abort_frame(t.token, false);
         core.abort_frame(t2.token, true);
@@ -1056,7 +1206,8 @@ mod tests {
         core.with_buffer(b0, |b| {
             assert_eq!(b.state, BufferState::Announced);
             assert!(!b.state.is_queued_info());
-        }).unwrap();
+        })
+        .unwrap();
         // Delivering twice is an error.
         assert!(core.mark_delivered(b0).is_err());
         // Requeue clears NEW_DATA and SIZE_FILLED.
@@ -1065,7 +1216,8 @@ mod tests {
             assert!(!b.new_data);
             assert_eq!(b.filled_size, 0);
             assert!(b.state.is_queued_info());
-        }).unwrap();
+        })
+        .unwrap();
     }
 
     #[test]
@@ -1094,18 +1246,23 @@ mod tests {
         core.with_buffer(b1, |b| {
             assert!(!b.new_data, "flush data is not new data");
             assert!(b.state.is_queued_info());
-        }).unwrap();
+        })
+        .unwrap();
 
         // OUTPUT_DISCARD: output queue drained, its event entries removed.
         core.flush(AcqQueueOp::OutputDiscard).unwrap();
         assert_eq!(core.await_delivery_count(), 0);
         assert_eq!(q.len(), 0);
-        assert!(core.with_buffer(b0, |b| b.state == BufferState::Announced).unwrap());
+        assert!(core
+            .with_buffer(b0, |b| b.state == BufferState::Announced)
+            .unwrap());
 
         // UNQUEUED_TO_INPUT: b0/b1/b2 are all in no pool by now.
         core.flush(AcqQueueOp::UnqueuedToInput).unwrap();
         assert_eq!(core.queued_count(), 3);
-        assert!(core.with_buffer(b2, |b| b.state == BufferState::Queued).unwrap());
+        assert!(core
+            .with_buffer(b2, |b| b.state == BufferState::Queued)
+            .unwrap());
 
         // ALL_TO_INPUT: everything stays in the pool, entries flushed.
         core.flush(AcqQueueOp::AllToInput).unwrap();
@@ -1159,7 +1316,8 @@ mod tests {
         let _t2 = core.begin_frame(12).unwrap();
         core.on_frame(_t2.token, 1, meta(), &[0x33; 12]).unwrap();
         core.mark_delivered(b0).unwrap();
-        core.with_buffer(b0, |b| assert!(b.filled_size > 0)).unwrap();
+        core.with_buffer(b0, |b| assert!(b.filled_size > 0))
+            .unwrap();
         core.flush(AcqQueueOp::UnqueuedToInput).unwrap();
         core.with_buffer(b0, |b| {
             assert_eq!(b.state, BufferState::Queued);
@@ -1203,7 +1361,9 @@ mod tests {
         core.discard_output();
         assert_eq!(q.len(), 0);
         assert_eq!(core.await_delivery_count(), 0);
-        assert!(core.with_buffer(b0, |b| b.state == BufferState::Announced).unwrap());
+        assert!(core
+            .with_buffer(b0, |b| b.state == BufferState::Announced)
+            .unwrap());
     }
 
     #[test]
@@ -1241,5 +1401,206 @@ mod tests {
             ..meta()
         };
         assert_eq!(hinted.payload_bytes(), Some(17));
+        let variable = FrameMeta {
+            delivered_height: Some(2),
+            ..meta()
+        };
+        assert_eq!(variable.payload_bytes(), Some(12));
+        assert_eq!(variable.delivered_payload_bytes(), Some(8));
+        assert_eq!(meta().delivered_payload_bytes(), Some(12));
+        let variable_padded = FrameMeta {
+            delivered_height: Some(1),
+            padding_x: 4,
+            padding_y: 2,
+            ..meta()
+        };
+        assert_eq!(variable_padded.delivered_payload_bytes(), Some(10));
+    }
+
+    #[test]
+    fn too_small_buffer_delivered_without_blocking_head() {
+        let core = DsCore::new();
+        let q = Arc::new(EventQueue::new());
+        core.set_event_queue(q.clone());
+        let (small, _) = announce(&core, 4);
+        let (big, _) = announce(&core, 64);
+        core.queue_buffer(small).unwrap();
+        core.queue_buffer(big).unwrap();
+        core.start_acquisition(GENTL_INFINITE).unwrap();
+
+        assert_eq!(core.begin_frame(8), Err(FrameError::TooSmall));
+        assert_eq!(core.num_underrun(), 0);
+        assert_eq!(
+            core.num_delivered(),
+            1,
+            "pushed to output -> record_delivery"
+        );
+        assert_eq!(core.await_delivery_count(), 1);
+        core.with_buffer(small, |b| {
+            assert_eq!(b.state, BufferState::Filled);
+            assert!(b.incomplete);
+            assert!(b.data_larger_than_buffer());
+            assert_eq!(b.filled_size, 0);
+            assert_eq!(b.data_size, 8);
+            assert!(b.new_data);
+            assert!(b.meta.is_none());
+        })
+        .unwrap();
+        match q.wait(SHORT) {
+            WaitResult::Entry(e) => assert_eq!(e.id, small),
+            other => panic!("expected small buffer event, got {other:?}"),
+        }
+
+        core.mark_delivered(small).unwrap();
+        let t = core.begin_frame(8).expect("next normal buffer not blocked");
+        assert_eq!(t.buffer_id, big);
+        assert!(core.on_frame(t.token, 1, meta(), &[0x11; 12]).is_some());
+        // Requeue resets DATA_LARGER_THAN_BUFFER and other per-frame flags.
+        core.queue_buffer(small).unwrap();
+        core.with_buffer(small, |b| {
+            assert!(!b.data_larger_than_buffer());
+            assert!(!b.incomplete);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn all_discard_prevents_filling_buffer_resurrection() {
+        let core = DsCore::new();
+        let q = Arc::new(EventQueue::new());
+        core.set_event_queue(q.clone());
+        let (b0, _) = announce(&core, 64);
+        core.queue_buffer(b0).unwrap();
+        core.start_acquisition(GENTL_INFINITE).unwrap();
+
+        let t1 = core.begin_frame(12).unwrap();
+        core.frame_progress(t1.token, 8, Some(meta()));
+        core.flush(AcqQueueOp::AllDiscard).unwrap();
+        assert_eq!(core.queued_count(), 0);
+        assert_eq!(core.await_delivery_count(), 0);
+        assert!(core
+            .with_buffer(b0, |b| b.state == BufferState::Filling)
+            .unwrap());
+
+        assert!(core.on_frame(t1.token, 1, meta(), &[]).is_none());
+        core.with_buffer(b0, |b| {
+            assert_eq!(b.state, BufferState::Announced);
+            assert!(b.meta.is_none());
+            assert!(!b.new_data);
+            assert!(!b.incomplete);
+            assert!(!b.data_larger_than_buffer());
+        })
+        .unwrap();
+        assert_eq!(q.len(), 0);
+        assert_eq!(core.num_delivered(), 0);
+
+        // Same protection when the transport releases via abort_frame(true).
+        core.queue_buffer(b0).unwrap();
+        let t2 = core.begin_frame(12).unwrap();
+        core.frame_progress(t2.token, 5, Some(meta()));
+        core.flush(AcqQueueOp::AllDiscard).unwrap();
+        core.abort_frame(t2.token, true);
+        core.with_buffer(b0, |b| {
+            assert_eq!(b.state, BufferState::Announced);
+            assert_eq!(b.filled_size, 0);
+        })
+        .unwrap();
+        assert_eq!(core.queued_count(), 0);
+        assert_eq!(core.await_delivery_count(), 0);
+        assert_eq!(q.len(), 0);
+        assert_eq!(core.num_delivered(), 0);
+        core.revoke(b0).unwrap();
+    }
+
+    #[test]
+    fn all_to_input_includes_filling_and_output_without_stale_delivery() {
+        let core = DsCore::new();
+        let q = Arc::new(EventQueue::new());
+        core.set_event_queue(q.clone());
+        let (b0, _) = announce(&core, 64);
+        let (b1, _) = announce(&core, 64);
+        core.queue_buffer(b0).unwrap();
+        core.queue_buffer(b1).unwrap();
+        core.start_acquisition(GENTL_INFINITE).unwrap();
+
+        let t = core.begin_frame(12).unwrap(); // b0 Filling, b1 Queued
+        core.frame_progress(t.token, 12, Some(meta()));
+        core.flush(AcqQueueOp::AllToInput).unwrap();
+        assert!(core
+            .with_buffer(b0, |b| b.state == BufferState::Filling)
+            .unwrap());
+        // Transport still owns the pointer; release returns b0 to input.
+        assert!(core.on_frame(t.token, 1, meta(), &[]).is_none());
+        assert_eq!(core.queued_count(), 2);
+        assert_eq!(core.await_delivery_count(), 0);
+        assert_eq!(q.len(), 0);
+        core.with_buffer(b0, |b| {
+            assert_eq!(b.state, BufferState::Queued);
+            assert_eq!(b.filled_size, 0);
+            assert_eq!(b.data_size, 0);
+            assert!(!b.new_data);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn abort_frame_incomplete_uses_frame_progress_and_meta() {
+        let core = DsCore::new();
+        let q = Arc::new(EventQueue::new());
+        core.set_event_queue(q.clone());
+        let (b0, _) = announce(&core, 64);
+        core.queue_buffer(b0).unwrap();
+        core.set_expected_payload_size(12);
+        core.start_acquisition(GENTL_INFINITE).unwrap();
+
+        let t = core.begin_frame(12).unwrap();
+        let m = FrameMeta {
+            chunk: Some(ChunkRegion {
+                offset: 12,
+                len: 16,
+                layout_id: 1,
+            }),
+            ..meta()
+        };
+        core.frame_progress(t.token, 7, Some(m));
+        core.abort_frame(t.token, true);
+        assert_eq!(core.await_delivery_count(), 1);
+        assert_eq!(core.queued_count(), 0);
+        core.with_buffer(b0, |b| {
+            assert_eq!(b.state, BufferState::Filled);
+            assert!(b.incomplete);
+            assert!(b.new_data);
+            assert_eq!(b.filled_size, 7);
+            assert_eq!(b.data_size, 12);
+            let m = b.meta.unwrap();
+            assert_eq!((m.width, m.height), (4, 3));
+            assert_eq!(m.payload_bytes, Some(7));
+            assert!(m.chunk.is_none());
+        })
+        .unwrap();
+        assert!(matches!(q.wait(SHORT), WaitResult::Entry(e) if e.id == b0));
+    }
+
+    #[test]
+    fn zero_copy_frame_progress_flags_oversized_delivery() {
+        let core = DsCore::new();
+        let (b0, _) = announce(&core, 16);
+        core.queue_buffer(b0).unwrap();
+        core.start_acquisition(GENTL_INFINITE).unwrap();
+        let t = core.begin_frame(8).unwrap();
+        let m = FrameMeta {
+            width: 16,
+            height: 2,
+            ..meta()
+        }; // 32 bytes
+        core.frame_progress(t.token, 32, Some(m));
+        assert_eq!(core.on_frame(t.token, 1, m, &[]), Some(b0));
+        core.with_buffer(b0, |b| {
+            assert!(b.data_larger_than_buffer());
+            assert!(b.incomplete);
+            assert_eq!(b.filled_size, 16);
+            assert_eq!(b.data_size, 32);
+        })
+        .unwrap();
     }
 }

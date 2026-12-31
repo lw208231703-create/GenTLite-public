@@ -33,10 +33,10 @@
 
 | # | 事项 | 状态 | 验证/边界 |
 |---|---|---|---|
-| C1 | gentl-gige GVSP resend/ARQ | ✅ 已有 | `GENTLITE_GEV_RESEND` 开关及门控 |
+| C1 | gentl-gige GVSP resend/ARQ | ✅ 已有 | `GENTLITE_GEV_RESEND` 开关及门控；2026-12-31 legacy 12B resend/独立发送 socket/临时错误延重试已闭环（见 AH），真机多包连丢待回归 |
 | C2 | gentl-gige 多通道接收 | ✅ 已有 | `GENTLITE_GEV_STREAM_CHANNELS`，默认 8 通道 |
-| C3 | U3V 事件接收 | ✅ 完成 | DEI 事件泵和 `EVENT_REMOTE_DEVICE` 已接线并实测 |
-| C4 | Windows U-A 异常路径收尾 | 待明确 | 保留 docs/00-governance/PENDING.md 旧项，需先定义具体异常场景 |
+| C3 | U3V 事件接收 | ✅ 完成 | DEI 事件泵和 `EVENT_REMOTE_DEVICE` 已接线并实测；2026-12-31 补注销停泵/重开重启、精确 SCD `EVENT_DATA_VALUE`、上限 1024 有界队列（见 AH） |
+| C4 | Windows U-A 异常路径收尾 | 🟡 部分代码闭环 | 2026-12-31 双端点 `flush`+`reset_pipe`、fatal `abort_all`、有界 leader resync 已落地并测试（见 AH）；物理拔线恢复/自动热插拔重开仍待真机定义场景并验证 |
 | C5 | pylon/MVS/Halcon + 我方 CTI + 真实相机 | 待真机/授权 | 分宿主记录发现、打开、GenApi 和采图结果 |
 | C6 | 真实相机矩阵回归 | 待真机 | 多品牌 GigE/U3V、不同帧格式和传输参数 |
 | C7 | CTI 被第三方 GenTL 宿主加载 | ✅ 无真机完成 | LDVision 显式加载、打开、参数和采图通过；真机宿主矩阵随 C5 |
@@ -475,4 +475,91 @@ GV < 2.0 且 XML 声明了包长上限时，默认路径**跳过 §11.7 fire 探
   1280×1024 采集全部通过）。相机侧遗留固件问题（WRITEMEM 假成功、fire_test_packet 挂死、
   小包发送丢包）已由 SDK 规避，仍建议厂家修复。
 
+## AH. 2026-12-31 GenTL 1.6 合规、GVSP resend/心跳/fatal 与 U3V 收流/事件批次
 
+验证口径：以下代码改动均**已通过单元测试与模拟器集成测试及全工作区回归**（Windows
+`cargo test --workspace`、`cargo all` 通过；Linux 交叉 `cargo check --workspace --all-targets`
+零警告通过）。**未在真机 LeadingOE、真机海康 U3V 上做回归验收，也不宣称新的真机吞吐数字**；
+相关真机项统一列入下方「仍待真机 / 仍 open」。
+
+### 已闭环（代码 + 测试依据）
+
+- **DsCore（`gentl/core/src/ds.rs`，GenTL 1.6 §6.4.4）**
+  - `ACQ_QUEUE_ALL_DISCARD`（op=4，§6.4.4.2）/`ACQ_QUEUE_ALL_TO_INPUT`（op=2，§6.4.4.1）
+    覆盖 Filling 在飞 buffer，释放后回干净 `Announced`/input，不交付旧帧不发 NewBuffer
+    （`all_discard_prevents_filling_buffer_resurrection`）。
+  - 过小队首 buffer 立即交付 output（`IS_INCOMPLETE=1`、`DATA_LARGER_THAN_BUFFER=1`、
+    `SIZE_FILLED=0`、`DATA_SIZE=payload_size`）并发一次 NewBuffer，传输层照常排空，不再
+    队头阻塞后续大 buffer（`too_small_buffer_delivered_without_blocking_head`、
+    `gentl/gige/tests/heartbeat_fatal.rs::too_small_buffer_reports_data_larger_than_buffer_without_stall`）。
+  - 半帧 `abort_frame(token, true)` 填真实 `SIZE_FILLED`（`frame_progress` 上报进度）并保留
+    帧头 `meta`（`abort_frame_incomplete_uses_frame_progress_and_meta`）；新增
+    `FrameMeta::delivered_payload_bytes()` 按交付行数贯通 U3V 可变帧高 chunk 偏移与 GVSP
+    extended chunk `image_bytes`；`DATA_LARGER_THAN_BUFFER` 两家改读真实字段。
+- **GenTL ABI 合规（两家 `lib.rs`、`gentl/core/src/error.rs`）**
+  - `DSGetBufferPartInfoStacked` 按 §6.3.5.18 逐项写 `iResult`（不支持 part 写
+    `NOT_IMPLEMENTED`），整体返回 `GC_ERR_SUCCESS` 并保存/恢复 `GCGetLastError`；非法句柄
+    `INVALID_HANDLE`（`abi_part_info_stacked_buffer_info_and_event_handle_errors`）。
+  - 事件接口错误码闭环（preflight **S-8** 销账）：token 不存在或模块类型与事件类型不匹配
+    返回 `GC_ERR_INVALID_HANDLE`；模块匹配但 event id 不支持仍 `GC_ERR_NOT_IMPLEMENTED`。
+  - GigE `BUFFER_INFO_PIXELFORMAT_NAMESPACE` 改 `4`（PFNC_32BIT，§6.4.4.6）。
+  - `GevStatus` 按状态码映射 GenTL 错误（`0x8001→NOT_IMPLEMENTED`、`0x8002/0x8005→INVALID_PARAMETER`、
+    `0x8003→INVALID_ADDRESS`、`0x8004/0x8006→ACCESS_DENIED`、`0x8007→BUSY`，其余 `IO`，
+    `gev_status_maps_to_gentl_codes`）；XML URL 读取支持 `0x8001` READREG 回退、`file:`
+    （含百分号解码与 zip）与 `local:`，`GCGetNumPortURLs` 检查 Second URL（0x400）。
+  - 远程设备事件队列上限 1024（满丢最旧）；`EVENT_NEW_BUFFER` 队列保持无界。
+- **GVCP / GVSP / 发现（`gentl/gvcp`、`gentl/gige`）**
+  - 1.2 legacy PACKETRESEND 12B 格式修正（§14.7.1 Fig 14-13）+ 客户端按 `extended_ids`
+    选择 12B/20B + 独立 `PacketResendSender` socket 不占控制锁（`legacy_12_packet_resend_recovers_and_uses_legacy_wire_form`）。
+  - GVSP 重组：异块包/trailer 隔离计数（`foreign_block_packets`）；`0x8010/0x8014` 延后
+    20ms 重试不闭合 gap（`temporarily_unavailable_defers_gap_and_retries`）；resend 关闭有
+    gaps 丢弃计 `frames_dropped_incomplete`；先跑 resend tick 再喂当前数据报；扩展 chunk
+    `STREAM_INFO_PAYLOAD_SIZE` 更新为含 chunk 总字节数且不小于 `SIZE_FILLED`。
+  - §11.7 二分写回最优无 FIRE SCPS 并读回取整排空（`open_channel_writes_back_best_negotiated_scps`）；
+    自动回退候选钳制 NIC MTU−28B（`clamp_auto_packet_size_respects_mtu_and_floor`）；通道
+    `x>0` 复用通道 0 XML max 的 legacy fire 保护判定。
+  - 心跳读 CCP + 可唤醒等待（`DevClose` <200ms），非 Monitor 丢 CCP 控制权/连错 ≥3 次触发
+    `control_lost` 并对所有 DS/设备队列 `abort_all()`（U3V fatal 同步改 `abort_all`），
+    阻塞 `EventGetData` 全部收到 `GC_ERR_ABORT`（`heartbeat_close_is_immediate_and_control_loss_aborts_all_waiters`）。
+  - 可选 `GENTLITE_GEV_STREAM_WATCHDOG_MS` 无包看门狗（默认 0 关）；发现按 NIC 绑定本机
+    IP 并行、过滤 `req_id`、同 MAC 优先同子网去重，流/消息 socket 过滤来源 IP；
+    `wait_ack` 过滤杂包且 PENDING_ACK 受 5s 总上限约束
+    （`pending_ack_flood_bounded_by_max_tx_timeout_and_restores_socket_timeout`）。
+- **U3V 流、控制与 DEI（`gentl/u3v`）**
+  - 去掉 30s 饥饿死线（块间不限时只 100ms 查 stop；块内预算 `GENTLITE_U3V_BLOCK_TIMEOUT_MS`
+    默认 5000ms，clamp 1000..=600000）。
+  - 复用 `scratch`/`leader`/`trailer`；payload 对齐快路径 `with_target_window` 直读 consumer
+    buffer（`direct_write_multi_piece_matches_pixels_and_size_filled`）；非支持 payload_type
+    按 MPS 对齐排空；leader 错帧有界 resync（`leader_resync_recovers_and_enforces_caps_and_io_errors`）。
+  - WinUSB 去 `PendingRead` staging 改 `read_stream_direct` 直写调用者缓冲（分段等待查 stop，
+    退出前 `AbortPipe`+等完成+`ResetPipe`）——**仅编译/单测验证，真机吞吐/长跑待验**。
+  - 控制事务 `request_id` 先比（忽略不匹配 ACK/PENDING_ACK，`ttc` 只对匹配 id 生效）、
+    去 8 轮上限改 5s 总 deadline（`unrelated_ack_ids_and_pending_acks_are_ignored`、
+    `pending_ack_request_id_checked_before_extension`）；失败对 OUT/IN 双管 `flush`+
+    `reset_pipe` 及 Windows 非超时错误 best-effort `WinUsb_ResetPipe`。
+  - DEI：`decode_event` 按 CCD `length`/SCD `event_size` 裁剪去 MPS padding；`EVENT_DATA_VALUE`
+    返回精确 SCD（含 12B SCD 头）；`EVENT_SIZE_MAX` 按 EIRM MPS 对齐实际缓冲；末注销
+    `EI_CONTROL=0` 停泵/重注册重启（`abi_dei_register_info_and_event_data_value`、
+    `register_unregister_stops_and_restarts_pump`）。
+
+### 仍待真机 / 仍 open（不得标完成）
+
+- **待真机回归**：LeadingOE（含 legacy resend、自动 SCPS 协商/MTU 钳制、多包连丢重传）、
+  真机海康 U3V（块预算与 resync、双端点 reset 恢复及高带宽吞吐；`read_stream_direct`
+  WinUSB 直写已在开发板虚拟 U3V 相机上实 USB 验证 2000/2000 完整帧与 10/10 启停无
+  incomplete）、外接物理相机链路上的 Linux `recvmmsg` 吞吐、心跳断链/`control_lost`
+  真机拔网线行为。（补充：Orange Pi aarch64 Linux 原生 `cargo test --workspace` 已
+  49 套件全绿零警告；本机 producer 连虚拟 GigE 相机 200/200 完整帧。）
+- **明确未实现 / open 能力缺口**：U3V 完整多 URB 异步预投递池（libusb async 池，UQ16）、
+  物理拔插自动热插拔重开、CCP 自动重连、U3V 控制端点 EP0 `SET ENDPOINT_HALT` 人为 stall
+  （按 UQ6 裁定不做，属 §4.1.4.1.2 已知偏差）、一包多 MultiEvent 拆分投递、
+  Multi-part / GenDC / Buffer Parts / Composite / Flow、Action Command、PTP、CSE、
+  `DSGetStatistics`、组播发现/组播流、IPv6。
+
+### 2026-12-31 NI-IMAQdx 26.8 交叉验证补充（设备侧/模拟器/中转站）
+用 NI-IMAQdx 官方 C API（`niimaqdx.dll` 26.8，与 NI MAX 同一协议栈）交叉测试发现并闭环：
+- 中转站/虚拟 GigE `SCPS`：**不再按链路 MTU 静默圆整**（2026-12-31 二次修正，`relay.rs` `clamp_scps_size`）。此前的 MTU 圆整虽让 §11.7 test packet 在 MTU=1500 链路上可达，但 NI-IMAQdx 写入 `PacketSize=8000` 后不回读 SCPS0，仍按 7952B/包偏移重组，而实际每包 1452B，导致整帧约 82% 为零（NI MAX 黑底稀疏横线花屏）；现改为 SCPS0 原样保留请求值（clamp 52..65535、4B 对齐），超 MTU 的数据报由 IP 分片透明承载，test packet 在 DF 发送失败时回退为可分片发送。实测 NI 默认 PacketSize=8000 下 1280×1024 Mono16、4096×4096 Mono8 像素内容正确（零占比 0.5%/98.6%），GenTLite producer 仍正确。
+- Null 后端 `read_block`/`write_block`（`virtual/null`）原先非单字长度返回全零/丢弃写，改为逐 4 字节循环调 `read_reg`/`write_reg`（非 4 对齐返回 `0x8005`），修复 GenApi 多字块读写出错。
+- `gentl/simulator` XML 补 SFNC 必需只读 `PayloadSize` 节点及 `REG_PAYLOAD_SIZE`（`0x10034`）动态同步与写保护（`WRITE_PROTECT`）：原模拟器 XML 缺 `PayloadSize` 导致经中转转发后 NI 读到 `PayloadSize=0` 丢弃全部帧。
+- 中转站上游 R-567s 修复（`relay.rs` `acq_gate` + `space.rs` XML `AcquisitionStart`/`AcquisitionStop` 地址解析）：XML 声明 `AcquisitionStart` 时，上游在收到主机 `AcquisitionStart` 前只排空缓冲不发常规流帧（测试包窗口干净、SCPS 可写、测试包正常发出）；未声明 `AcquisitionStart` 的测试 XML 保持原行为。新增 e2e `relay_holds_regular_stream_until_acquisition_start_r567s`。
+- NI-IMAQdx 实测结果（默认参数、无手工设包长）：直发虚拟 GigE `cam5` 100/100 帧、穿两跳中转链路 `Null 源 → 中转站 → NI` 100/100 帧（NI 自身统计 `lostBuf=0, lostPkt=0, reqResend=0`）；NI 原生 USB3 Vision 栈（U3V 接口切 `niu3vk` 驱动，测后已切回 `oem92.inf` WinUSB）对虚拟 U3V gadget `cam4` 100/100 帧；NI 动态改 ROI `640×480`/`1280×1024` 各 50/50 帧。XML 经 NI 自带 `GenApiSchema_Version_1_1.xsd` 校验 0 错误。

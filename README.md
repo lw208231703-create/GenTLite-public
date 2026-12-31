@@ -17,8 +17,10 @@ Written in Rust, C ABI, MIT licensed.
   spec 1.2) transport implementations
 - GenTL 1.6 C ABI — all 64 entry points exported; GVSP payload datagrams are
   copied straight into the announced consumer buffer (no intermediate frame
-  staging; that per-datagram copy is the only user-space copy) and U3V blocks
-  are reassembled from segmented transfers
+  staging; that per-datagram copy is the only user-space copy); U3V blocks are
+  reassembled from segmented transfers, with aligned payload windows read
+  directly into the consumer buffer (no per-frame scratch allocation) and
+  unaligned tail / drain pieces going through a reused scratch buffer
 - Recognition of all 273 PFNC pixel formats with payload-size computation
   (planar formats are sized as one whole-buffer payload; their multi-part
   GenTL presentation needs Buffer Parts, which are not implemented); camera
@@ -45,6 +47,23 @@ Point a GenTL consumer at the build directory (add it to
 `gentl/consumer-test/` is a C++ reference; run
 `cargo run --example grab_u3v -- <id> 100` to grab frames, or
 `cargo test --workspace` for a hardware-free regression.
+
+## Diagnostics and tuning
+
+Optional environment variables (all unset by default unless noted):
+
+- `GENTLITE_LOG`: leveled diagnostics (`off`/`error`/`warn`/`info`/`debug` or
+  `target=level` such as `gige=debug`; default `warn`).
+- `GENTLITE_GEV_PACKET_SIZE`: `>0` fixes the GigE packet size, overriding the
+  default §11.7 auto negotiation and legacy fire-test guard.
+- `GENTLITE_GEV_STREAM_WATCHDOG_MS`: GVSP no-packet watchdog in ms; default `0`
+  (off, safe for trigger mode). Values `>0` route a silent stream to the
+  receiver-fatal path.
+- `GENTLITE_U3V_BLOCK_TIMEOUT_MS`: U3V in-block read budget in ms (default
+  `5000`, clamped to 1000–600000); waiting for the next block leader between
+  blocks has no starvation deadline (external triggers may be arbitrarily spaced).
+- `GENTLITE_DISCOVERY_TARGETS`: extra unicast GVCP discovery targets; and
+  `GENTLITE_GEV_RCVBUF_KB`: socket receive buffer request in KB.
 
 ## Repository layout
 
@@ -89,6 +108,18 @@ and dependency direction.
 - GenTL CTI packaging: `cargo cti` produces `.cti` twins on both Windows
   (`.dll`) and Linux (`.so`), and `TL_INFO_PATHNAME` reports the loaded CTI
   path on both platforms.
+- Latest regression (2026-12-31): all 64 GenTL entry points, the GenTL 1.6
+  compliance fixes (flush/discard of in-flight buffers, incomplete
+  `SIZE_FILLED` and header metadata, small-head delivery, stacked buffer-part
+  results and event error codes) and packet-loss resend / heartbeat / fatal
+  `abort_all` behaviour are covered by unit and simulator end-to-end tests;
+  the full workspace regression passes with zero warnings on Windows and
+  natively on Orange Pi aarch64 Linux (49 suites). Live grabs against the board's
+  virtual cameras completed 200/200 complete GigE frames and, over real USB with
+  the new WinUSB direct-read path, 2000/2000 complete U3V frames plus 10/10 clean
+  start/stop cycles. Physical LeadingOE/Hikrobot cameras and external-link
+  `recvmmsg` throughput remain to be verified on
+  hardware.
 - Standards status: the core GigE/U3V/GenTL paths are audited, but this is a
   supported-subset implementation, not a claim of complete GigE Vision 3.0 /
   USB3 Vision 1.2 compliance. See

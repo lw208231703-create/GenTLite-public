@@ -25,8 +25,9 @@ use std::time::Duration;
 
 use gentl_core::types::*;
 use gentl_core::{
-    channel::ControlChannel, close_handle_tree, ds as ds_core, event_queue::WaitResult, free_handle, from_handle,
-    last_error, set_error, set_last_error, to_handle, to_handle_child, GentlError, GentlResult,
+    channel::ControlChannel, close_handle_tree, ds as ds_core, event_queue::WaitResult,
+    free_handle, from_handle, last_error, set_error, set_last_error, to_handle, to_handle_child,
+    GentlError, GentlResult,
 };
 
 // Module wiring after the Phase B USB-backend split (docs/00-governance/PENDING.md
@@ -37,8 +38,8 @@ use gentl_core::{
 // rusb/libusb on Unix (linux/discovery.rs, usbio/libusb.rs).
 mod control;
 mod cti;
-mod device_events;
 pub mod descriptors;
+mod device_events;
 pub mod packets;
 mod stream;
 
@@ -551,7 +552,8 @@ fn module_path() -> Option<String> {
         let mut module = std::ptr::null_mut();
         let ok = unsafe {
             GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                 anchor as *const u16,
                 &mut module,
             )
@@ -564,7 +566,11 @@ fn module_path() -> Option<String> {
         if n == 0 {
             return None;
         }
-        Some(OsString::from_wide(&buf[..n as usize]).to_string_lossy().into_owned())
+        Some(
+            OsString::from_wide(&buf[..n as usize])
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
     #[cfg(target_os = "linux")]
     {
@@ -577,7 +583,11 @@ fn module_path() -> Option<String> {
         if ok == 0 || info.dli_fname.is_null() {
             return None;
         }
-        Some(unsafe { CStr::from_ptr(info.dli_fname) }.to_string_lossy().into_owned())
+        Some(
+            unsafe { CStr::from_ptr(info.dli_fname) }
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -1209,15 +1219,31 @@ fn device_info(
 ) -> GCError {
     let ident = &device.identity;
     let bootstrap = &device.bootstrap;
-    let manufacturer = if ident.manufacturer.is_empty() { &bootstrap.manufacturer } else { &ident.manufacturer };
-    let model = if ident.model.is_empty() { &bootstrap.model } else { &ident.model };
+    let manufacturer = if ident.manufacturer.is_empty() {
+        &bootstrap.manufacturer
+    } else {
+        &ident.manufacturer
+    };
+    let model = if ident.model.is_empty() {
+        &bootstrap.model
+    } else {
+        &ident.model
+    };
     let user_defined_name = if ident.user_defined_name.is_empty() {
         &bootstrap.user_defined_name
     } else {
         &ident.user_defined_name
     };
-    let serial_number = if ident.serial_number.is_empty() { &bootstrap.serial_number } else { &ident.serial_number };
-    let device_version = if ident.device_version.is_empty() { &bootstrap.device_version } else { &ident.device_version };
+    let serial_number = if ident.serial_number.is_empty() {
+        &bootstrap.serial_number
+    } else {
+        &ident.serial_number
+    };
+    let device_version = if ident.device_version.is_empty() {
+        &bootstrap.device_version
+    } else {
+        &ident.device_version
+    };
     unsafe {
         match i_info_cmd {
             DEVICE_INFO_ID => info_string(pi_type, p_buffer, pi_size, &device.id),
@@ -1241,9 +1267,7 @@ fn device_info(
             DEVICE_INFO_USER_DEFINED_NAME => {
                 info_string(pi_type, p_buffer, pi_size, user_defined_name)
             }
-            DEVICE_INFO_SERIAL_NUMBER => {
-                info_string(pi_type, p_buffer, pi_size, serial_number)
-            }
+            DEVICE_INFO_SERIAL_NUMBER => info_string(pi_type, p_buffer, pi_size, serial_number),
             DEVICE_INFO_VERSION => info_string(pi_type, p_buffer, pi_size, device_version),
             DEVICE_INFO_TIMESTAMP_FREQUENCY => {
                 let v: u64 = 1_000_000_000; // U3V timestamps are ns
@@ -1500,9 +1524,7 @@ pub extern "C" fn DSGetInfo(
                     info_value(pi_type, INFO_DATATYPE_BOOL8, p_buffer, pi_size, &v)
                 }
                 STREAM_INFO_TLTYPE => info_string(pi_type, p_buffer, pi_size, TL_TYPE_U3V),
-                STREAM_INFO_NUM_CHUNKS_MAX => {
-                                        fail(GentlError::NotAvailable)
-                }
+                STREAM_INFO_NUM_CHUNKS_MAX => fail(GentlError::NotAvailable),
                 STREAM_INFO_BUF_ANNOUNCE_MIN => {
                     let v: usize = 1;
                     info_value(pi_type, INFO_DATATYPE_SIZET, p_buffer, pi_size, &v)
@@ -1705,10 +1727,7 @@ pub extern "C" fn DSStopAcquisition(h_ds: DSHandle, i_stop_flags: AcqStopFlags) 
             Ok(d) => d,
             Err(e) => return e,
         };
-        let engine = gentl_core::ds::stop_sequence(
-            || ds.core.stop_acquisition(),
-            || ds.stop(kill),
-        );
+        let engine = gentl_core::ds::stop_sequence(|| ds.core.stop_acquisition(), || ds.stop(kill));
         match engine {
             Ok(()) => GC_ERR_SUCCESS,
             Err(e) => fail(e),
@@ -1752,6 +1771,7 @@ struct BufferSnapshot {
     new_data: bool,
     filled_size: usize,
     incomplete: bool,
+    data_larger_than_buffer: bool,
     meta: Option<ds_core::FrameMeta>,
     block_id: u64,
 }
@@ -1787,6 +1807,7 @@ pub extern "C" fn DSGetBufferInfo(
             filled_size: b.filled_size,
             data_size: b.data_size,
             incomplete: b.incomplete,
+            data_larger_than_buffer: b.data_larger_than_buffer(),
             meta: b.meta,
             block_id: b.block_id,
         }) {
@@ -1956,19 +1977,19 @@ pub extern "C" fn DSGetBufferInfo(
                     Err(e) => fail(e),
                 },
                 BUFFER_INFO_DATA_LARGER_THAN_BUFFER => {
-                    let v: u8 = 0;
+                    let v: u8 = u8::from(snap.data_larger_than_buffer);
                     info_value(pi_type, INFO_DATATYPE_BOOL8, p_buffer, pi_size, &v)
                 }
                 BUFFER_INFO_CONTAINS_CHUNKDATA => {
                     let v: u8 = u8::from(snap.meta.and_then(|m| m.chunk).is_some());
                     info_value(pi_type, INFO_DATATYPE_BOOL8, p_buffer, pi_size, &v)
                 }
-                            BUFFER_INFO_IS_COMPOSITE => {
-                // Classic contiguous buffers: never a composite buffer.
-                let v: u8 = 0;
-                info_value(pi_type, INFO_DATATYPE_BOOL8, p_buffer, pi_size, &v)
-            }
-_ => not_implemented("DSGetBufferInfo cmd"),
+                BUFFER_INFO_IS_COMPOSITE => {
+                    // Classic contiguous buffers: never a composite buffer.
+                    let v: u8 = 0;
+                    info_value(pi_type, INFO_DATATYPE_BOOL8, p_buffer, pi_size, &v)
+                }
+                _ => not_implemented("DSGetBufferInfo cmd"),
             }
         }
     })
@@ -2009,6 +2030,7 @@ pub extern "C" fn DSGetBufferChunkData(
             filled_size: b.filled_size,
             data_size: b.data_size,
             incomplete: b.incomplete,
+            data_larger_than_buffer: b.data_larger_than_buffer(),
             meta: b.meta,
             block_id: b.block_id,
         }) {
@@ -2071,11 +2093,18 @@ pub extern "C" fn GCRegisterEvent(
             return fail(GentlError::InvalidParameter("phEvent"));
         }
         unsafe { *ph_event = ptr::null_mut() };
-        if i_event_id == EVENT_REMOTE_DEVICE {
-            let device = match unsafe { from_handle::<U3vDevice>(h_event_src) } {
-                Ok(d) => d,
-                Err(_) => return fail(GentlError::InvalidHandle),
-            };
+        // Dispatch by the module actually behind h_event_src: an invalid
+        // token or wrong module type for the event source is INVALID_HANDLE
+        // (§6.3.7.6); an unsupported event id on a matching module is
+        // NOT_IMPLEMENTED.
+        if let Ok(device) = unsafe { from_handle::<U3vDevice>(h_event_src) } {
+            if i_event_id == EVENT_NEW_BUFFER {
+                // DataStream event type requested on a Device handle.
+                return fail(GentlError::InvalidHandle);
+            }
+            if i_event_id != EVENT_REMOTE_DEVICE {
+                return not_implemented("GCRegisterEvent: event type");
+            }
             if let Err(e) = parent_alive(&device.parent) {
                 return e;
             }
@@ -2088,16 +2117,17 @@ pub extern "C" fn GCRegisterEvent(
         }
         let ds = match unsafe { from_handle::<U3vDataStream>(h_event_src) } {
             Ok(d) => d,
-            Err(_) => return not_implemented("GCRegisterEvent: event source module"),
+            Err(e) => return fail(e),
         };
-        if let Err(e) = parent_alive(&ds.parent) {
-            return e;
+        if i_event_id == EVENT_REMOTE_DEVICE {
+            // Device event type requested on a DataStream handle.
+            return fail(GentlError::InvalidHandle);
         }
         if i_event_id != EVENT_NEW_BUFFER {
-            // §6.3.7.6: NOT_IMPLEMENTED also covers event types not valid
-            // for the module. Device-event delivery (EVENT_FEATURE_INVALIDATE
-            // over the DEI) is a follow-up (docs/00-governance/OPEN-QUESTIONS.md UQ7).
             return not_implemented("event type");
+        }
+        if let Err(e) = parent_alive(&ds.parent) {
+            return e;
         }
         let module = match ds.register_event(i_event_id) {
             Ok(m) => m,
@@ -2111,20 +2141,25 @@ pub extern "C" fn GCRegisterEvent(
 #[cfg_attr(feature = "cti-exports", no_mangle)]
 pub extern "C" fn GCUnregisterEvent(h_event_src: EventSrcHandle, i_event_id: EventType) -> GCError {
     guard(|| {
-        if i_event_id == EVENT_REMOTE_DEVICE {
-            let device = match unsafe { from_handle::<U3vDevice>(h_event_src) } {
-                Ok(d) => d,
-                Err(_) => return fail(GentlError::InvalidHandle),
-            };
-            return match device.events.unregister(i_event_id) {
+        if let Ok(device) = unsafe { from_handle::<U3vDevice>(h_event_src) } {
+            if i_event_id == EVENT_NEW_BUFFER {
+                return fail(GentlError::InvalidHandle);
+            }
+            if i_event_id != EVENT_REMOTE_DEVICE {
+                return not_implemented("GCUnregisterEvent: event type");
+            }
+            return match device.events.unregister(&device, i_event_id) {
                 Ok(()) => GC_ERR_SUCCESS,
                 Err(e) => fail(e),
             };
         }
         let ds = match unsafe { from_handle::<U3vDataStream>(h_event_src) } {
             Ok(d) => d,
-            Err(_) => return not_implemented("GCUnregisterEvent: event source module"),
+            Err(e) => return fail(e),
         };
+        if i_event_id == EVENT_REMOTE_DEVICE {
+            return fail(GentlError::InvalidHandle);
+        }
         if i_event_id != EVENT_NEW_BUFFER {
             return not_implemented("event type");
         }
@@ -2259,7 +2294,7 @@ pub extern "C" fn EventGetInfo(
             if ev.queue.is_dead() {
                 return fail(GentlError::InvalidHandle);
             }
-            let data_size = 64 * 1024usize;
+            let data_size = ev.max_event_size();
             return unsafe {
                 match i_info_cmd {
                     EVENT_EVENT_TYPE => {
@@ -2649,13 +2684,18 @@ pub extern "C" fn EventGetDataInfo(
         }
         let event_module = match unsafe { from_handle::<DeviceEventModule>(h_event) } {
             Ok(ev) => ev,
-            Err(_) => return not_implemented("EventGetDataInfo: event type"),
+            // Non-event handle or non-DeviceEventModule handle: §6.3.7.3
+            // INVALID_HANDLE.
+            Err(e) => return fail(e),
         };
         if event_module.queue.is_dead() {
             return fail(GentlError::InvalidHandle);
         }
-        if p_in_buffer.is_null() {
-            return fail(GentlError::InvalidParameter("pInBuffer"));
+        if event_module.event_type != EVENT_REMOTE_DEVICE {
+            return not_implemented("EventGetDataInfo: event type");
+        }
+        if p_in_buffer.is_null() || i_in_size == 0 {
+            return fail(GentlError::InvalidParameter("pInBuffer/iInSize"));
         }
         let bytes = unsafe { std::slice::from_raw_parts(p_in_buffer as *const u8, i_in_size) };
         let event = match packets::decode_event(bytes) {
@@ -2674,16 +2714,29 @@ pub extern "C" fn EventGetDataInfo(
                 let v = u64::from(event.event_id);
                 unsafe { info_value(pi_type, INFO_DATATYPE_UINT64, p_out_buffer, pi_out_size, &v) }
             }
-            // EVENT_DATA_VALUE: the remote event port mapping. U3V 1.2
-            // §4.1.3.3.2: the mapping starts immediately after the CCD, so
-            // the prefix (4 bytes) and CCD (8 bytes) are not part of it.
+            // EVENT_DATA_VALUE (§6.4.6.3, EVENT_REMOTE_DEVICE): data
+            // addressable through the remote device's nodemap event port
+            // starting at port address 0. U3V 1.2 §4.1.3.3.2 places address
+            // 0 immediately after the CCD (offset 0: 2B reserved/event_size,
+            // offset 2: event_id, offset 4: timestamp, offset 12: data).
+            // `decode_event` already excluded prefix+CCD and trimmed MPS
+            // padding per CCD length / event_size, so the SCD slice is
+            // `CMD_OVERHEAD .. CMD_OVERHEAD + 12 + data.len()`.
             1 => {
-                if i_in_size < packets::CMD_OVERHEAD {
+                let scd_len = 12 + event.data.len();
+                let end = packets::CMD_OVERHEAD.saturating_add(scd_len);
+                if end > bytes.len() {
                     return fail(GentlError::InvalidParameter("event data"));
                 }
-                let scd = &bytes[packets::CMD_OVERHEAD..];
+                let scd = &bytes[packets::CMD_OVERHEAD..end];
                 unsafe {
-                    info_bytes(pi_type, INFO_DATATYPE_BUFFER, p_out_buffer, pi_out_size, scd)
+                    info_bytes(
+                        pi_type,
+                        INFO_DATATYPE_BUFFER,
+                        p_out_buffer,
+                        pi_out_size,
+                        scd,
+                    )
                 }
             }
             _ => not_implemented("EventGetDataInfo cmd"),
@@ -2782,9 +2835,36 @@ pub extern "C" fn DSGetNumBufferParts(
     })
 }
 
-// DSGetBufferPartInfo stays NOT_IMPLEMENTED: no parts are ever reported
-// (§6.3.5.15), so a compliant consumer never calls it.
-stub!(DSGetBufferPartInfo(h_ds: DSHandle, h_buffer: BufferHandle, i_part_index: u32, i_info_cmd: BufferPartInfoCmd, pi_type: *mut InfoDataType, p_buffer: *mut core::ffi::c_void, pi_size: *mut usize));
+/// §6.3.5.16: the producer reports no buffer parts (§6.3.5.15 answers
+/// `GC_ERR_NO_DATA`), so part info queries are `GC_ERR_NOT_IMPLEMENTED`.
+#[cfg_attr(feature = "cti-exports", no_mangle)]
+pub extern "C" fn DSGetBufferPartInfo(
+    h_ds: DSHandle,
+    h_buffer: BufferHandle,
+    i_part_index: u32,
+    i_info_cmd: BufferPartInfoCmd,
+    pi_type: *mut InfoDataType,
+    p_buffer: *mut core::ffi::c_void,
+    pi_size: *mut usize,
+) -> GCError {
+    guard(|| {
+        let e = check_info_args(pi_type, pi_size);
+        if e != GC_ERR_SUCCESS {
+            return e;
+        }
+        let ds = match ds_from(h_ds) {
+            Ok(d) => d,
+            Err(e) => return e,
+        };
+        if let Err(e) = ds_buffer_from(&ds, h_buffer) {
+            return e;
+        }
+        let _ = i_part_index;
+        let _ = i_info_cmd;
+        let _ = p_buffer;
+        not_implemented("DSGetBufferPartInfo: buffer parts")
+    })
+}
 
 /* GenTL v1.6 */
 stub!(DSAnnounceCompositeBuffer(h_ds: DSHandle, i_num_segments: usize, pp_segments: *mut *mut core::ffi::c_void, pi_sizes: *mut usize, p_private: *mut core::ffi::c_void, ph_buffer: *mut BufferHandle));
@@ -2853,9 +2933,26 @@ pub extern "C" fn DSGetBufferPartInfoStacked(
                 return e;
             }
         }
-        // This producer reports no buffer parts at all (6.3.5.15/6.3.5.18):
-        // querying parts is not implemented as a whole call.
-        fail(GentlError::NotImplemented("buffer parts"))
+        // Parts are not implemented, so each entry gets its own iResult
+        // (GC_ERR_NOT_IMPLEMENTED) while the stacked call itself returns
+        // GC_ERR_SUCCESS and preserves the incoming last error (§6.3.5.18).
+        let (saved_code, saved_text) = last_error();
+        for i in 0..i_num_infos {
+            let entry = unsafe { &mut *p_info_stacked.add(i) };
+            let mut size = entry.i_size;
+            entry.i_result = DSGetBufferPartInfo(
+                h_ds,
+                h_buffer,
+                entry.i_part_index,
+                entry.i_info_cmd,
+                &mut entry.i_type,
+                entry.p_buffer,
+                &mut size,
+            );
+            entry.i_size = size;
+        }
+        set_error(saved_code, &saved_text);
+        GC_ERR_SUCCESS
     })
 }
 stub!(DSGetNumFlows(h_ds: DSHandle, pi_num_flows: *mut u32));
@@ -2920,6 +3017,7 @@ pub extern "C" fn DSGetBufferSegmentInfo(
             filled_size: b.filled_size,
             data_size: b.data_size,
             incomplete: b.incomplete,
+            data_larger_than_buffer: b.data_larger_than_buffer(),
             meta: b.meta,
             block_id: b.block_id,
         }) {
@@ -2928,20 +3026,12 @@ pub extern "C" fn DSGetBufferSegmentInfo(
         };
         unsafe {
             match i_info_cmd {
-                SEGMENT_INFO_BASE => info_value(
-                    pi_type,
-                    INFO_DATATYPE_PTR,
-                    p_buffer,
-                    pi_size,
-                    &snap.base,
-                ),
-                SEGMENT_INFO_SIZE => info_value(
-                    pi_type,
-                    INFO_DATATYPE_SIZET,
-                    p_buffer,
-                    pi_size,
-                    &snap.size,
-                ),
+                SEGMENT_INFO_BASE => {
+                    info_value(pi_type, INFO_DATATYPE_PTR, p_buffer, pi_size, &snap.base)
+                }
+                SEGMENT_INFO_SIZE => {
+                    info_value(pi_type, INFO_DATATYPE_SIZET, p_buffer, pi_size, &snap.size)
+                }
                 SEGMENT_INFO_IS_INCOMPLETE => {
                     let v: u8 = u8::from(snap.incomplete);
                     info_value(pi_type, INFO_DATATYPE_BOOL8, p_buffer, pi_size, &v)
@@ -2957,6 +3047,16 @@ pub extern "C" fn DSGetBufferSegmentInfo(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use gentl_core::ds::FrameSink;
+
+    /// Process-wide library init / handle-table generation are shared state:
+    /// serialize tests that call `GCInitLib`/`GCCloseLib` or create handles.
+    static ABI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn abi_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn write_string_size_fit_too_small_and_query() {
@@ -3023,10 +3123,7 @@ mod tests {
             } else {
                 body.starts_with("guard(||")
             };
-            assert!(
-                guarded,
-                "`{name}` does not wrap its body in guard(|| ...)"
-            );
+            assert!(guarded, "`{name}` does not wrap its body in guard(|| ...)");
             checked += 1;
             rest = &after[brace + 1..];
         }
@@ -3043,6 +3140,7 @@ mod tests {
     /// run there.
     #[test]
     fn tl_lifecycle_and_error_paths() {
+        let _serial = abi_test_lock();
         assert_eq!(GCCloseLib(), GC_ERR_NOT_INITIALIZED);
         let mut tl: TLHandle = ptr::null_mut();
         assert_eq!(TLOpen(&mut tl), GC_ERR_NOT_INITIALIZED);
@@ -3084,7 +3182,10 @@ mod tests {
             ),
             GC_ERR_SUCCESS
         );
-        assert_eq!(unsafe { c_str(gbuf.as_ptr() as *const c_char) }, Some("U3V"));
+        assert_eq!(
+            unsafe { c_str(gbuf.as_ptr() as *const c_char) },
+            Some("U3V")
+        );
         let mut gsize = gbuf.len();
         assert_eq!(
             GCGetInfo(0x7FFF, &mut gt, gbuf.as_mut_ptr().cast(), &mut gsize),
@@ -3265,21 +3366,11 @@ mod tests {
         // every module function after close is NOT_INITIALIZED too.
         // 6.3.5.17/6.3.5.18: iNumInfos == 0 is INVALID_PARAMETER.
         assert_eq!(
-            DSGetBufferInfoStacked(
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                0
-            ),
+            DSGetBufferInfoStacked(ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0),
             GC_ERR_INVALID_PARAMETER
         );
         assert_eq!(
-            DSGetBufferPartInfoStacked(
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                0
-            ),
+            DSGetBufferPartInfoStacked(ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0),
             GC_ERR_INVALID_PARAMETER
         );
         assert_eq!(GCCloseLib(), GC_ERR_SUCCESS);
@@ -3340,5 +3431,367 @@ mod tests {
         );
         assert_eq!(TLClose(new_tl), GC_ERR_SUCCESS);
         assert_eq!(GCCloseLib(), GC_ERR_SUCCESS);
+    }
+
+    #[cfg(windows)]
+    fn ensure_lib_init() -> bool {
+        let was = LIB_INITIALIZED.load(Ordering::SeqCst);
+        if !was {
+            assert_eq!(GCInitLib(), GC_ERR_SUCCESS);
+        }
+        was
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn abi_part_info_stacked_buffer_info_and_event_handle_errors() {
+        let _serial = abi_test_lock();
+        let was_init = ensure_lib_init();
+
+        let ctrl = crate::usbio::mock::MockGenCp::new();
+        let stream_pipe = Arc::new(crate::usbio::mock::ScriptPipe::new(512, vec![]));
+        let stream_dyn: Arc<dyn crate::usbio::UsbPipe> = stream_pipe.clone();
+        let device = crate::cti::make_test_device(ctrl, Some(stream_dyn), None, Some(0x20_000));
+        let ds = crate::stream::U3vDataStream::for_test(&device, stream_pipe, 64);
+        let h_ds = to_handle(ds.clone());
+        let mut h_buf: BufferHandle = ptr::null_mut();
+        assert_eq!(
+            DSAllocAndAnnounceBuffer(h_ds, 64, ptr::null_mut(), &mut h_buf),
+            GC_ERR_SUCCESS
+        );
+
+        // DSGetBufferPartInfo returns NOT_IMPLEMENTED on a valid handle.
+        let mut ptype: InfoDataType = 0;
+        let mut psz: usize = 0;
+        assert_eq!(
+            DSGetBufferPartInfo(h_ds, h_buf, 0, 0, &mut ptype, ptr::null_mut(), &mut psz),
+            GC_ERR_NOT_IMPLEMENTED
+        );
+
+        // Stacked part info: overall SUCCESS, per-entry iResult, last error
+        // preserved across the call (§6.3.5.18).
+        fail(GentlError::Busy);
+        let before_err = last_error();
+        let mut entries = [
+            gentl_core::types::DSBufferPartInfoStacked {
+                i_part_index: 0,
+                i_info_cmd: 0,
+                i_result: 123,
+                i_type: 0,
+                p_buffer: ptr::null_mut(),
+                i_size: 0,
+            },
+            gentl_core::types::DSBufferPartInfoStacked {
+                i_part_index: 1,
+                i_info_cmd: 2,
+                i_result: 123,
+                i_type: 0,
+                p_buffer: ptr::null_mut(),
+                i_size: 0,
+            },
+        ];
+        assert_eq!(
+            DSGetBufferPartInfoStacked(h_ds, h_buf, entries.as_mut_ptr(), 2),
+            GC_ERR_SUCCESS
+        );
+        assert_eq!(entries[0].i_result, GC_ERR_NOT_IMPLEMENTED);
+        assert_eq!(entries[1].i_result, GC_ERR_NOT_IMPLEMENTED);
+        assert_eq!(last_error(), before_err);
+        assert_eq!(
+            DSGetBufferPartInfoStacked(h_ds, h_buf, entries.as_mut_ptr(), 0),
+            GC_ERR_INVALID_PARAMETER
+        );
+        assert_eq!(
+            DSGetBufferPartInfoStacked(ptr::null_mut(), h_buf, entries.as_mut_ptr(), 1),
+            GC_ERR_INVALID_HANDLE
+        );
+
+        // PIXELFORMAT_NAMESPACE == 4 (PFNC 32-bit) and initial
+        // DATA_LARGER_THAN_BUFFER == 0.
+        let mut ns: u64 = 0;
+        let mut ns_size = std::mem::size_of::<u64>();
+        assert_eq!(
+            DSGetBufferInfo(
+                h_ds,
+                h_buf,
+                BUFFER_INFO_PIXELFORMAT_NAMESPACE,
+                &mut ptype,
+                (&mut ns as *mut u64).cast(),
+                &mut ns_size
+            ),
+            GC_ERR_SUCCESS
+        );
+        assert_eq!(ns, 4);
+        let mut larger: u8 = 7;
+        let mut larger_size = 1usize;
+        assert_eq!(
+            DSGetBufferInfo(
+                h_ds,
+                h_buf,
+                BUFFER_INFO_DATA_LARGER_THAN_BUFFER,
+                &mut ptype,
+                (&mut larger as *mut u8).cast(),
+                &mut larger_size
+            ),
+            GC_ERR_SUCCESS
+        );
+        assert_eq!(larger, 0);
+
+        // Deliver a too-large payload for the 64-byte buffer: core flags
+        // DATA_LARGER_THAN_BUFFER and IS_INCOMPLETE on the delivered buffer.
+        assert_eq!(DSQueueBuffer(h_ds, h_buf), GC_ERR_SUCCESS);
+        ds.core.start_acquisition(100).expect("start acq");
+        let err = ds
+            .core
+            .begin_frame(1024)
+            .expect_err("64-byte buffer too small");
+        assert_eq!(err, gentl_core::ds::FrameError::TooSmall);
+        assert_eq!(
+            DSGetBufferInfo(
+                h_ds,
+                h_buf,
+                BUFFER_INFO_DATA_LARGER_THAN_BUFFER,
+                &mut ptype,
+                (&mut larger as *mut u8).cast(),
+                &mut larger_size
+            ),
+            GC_ERR_SUCCESS
+        );
+        assert_eq!(larger, 1);
+        assert_eq!(
+            DSFlushQueue(h_ds, 4), // ACQ_QUEUE_ALL_DISCARD
+            GC_ERR_SUCCESS
+        );
+        let mut queued: u8 = 1;
+        assert_eq!(
+            DSGetBufferInfo(
+                h_ds,
+                h_buf,
+                BUFFER_INFO_IS_QUEUED,
+                &mut ptype,
+                (&mut queued as *mut u8).cast(),
+                &mut larger_size
+            ),
+            GC_ERR_SUCCESS
+        );
+        assert_eq!(queued, 0);
+
+        // Invalid / wrong-module handles on event functions -> INVALID_HANDLE.
+        let bogus = 0xDEAD_1234usize as *mut core::ffi::c_void;
+        for h in [ptr::null_mut(), bogus, h_ds] {
+            let mut size: usize = 64;
+            let in_buf = [0u8; 64];
+            assert_eq!(
+                EventGetData(h, ptr::null_mut(), &mut size, 0),
+                GC_ERR_INVALID_HANDLE
+            );
+            assert_eq!(
+                EventGetDataInfo(
+                    h,
+                    in_buf.as_ptr().cast(),
+                    in_buf.len(),
+                    0,
+                    &mut ptype,
+                    ptr::null_mut(),
+                    &mut size
+                ),
+                GC_ERR_INVALID_HANDLE
+            );
+            assert_eq!(EventFlush(h), GC_ERR_INVALID_HANDLE);
+            assert_eq!(EventKill(h), GC_ERR_INVALID_HANDLE);
+            assert_eq!(
+                EventGetInfo(h, EVENT_SIZE_MAX, &mut ptype, ptr::null_mut(), &mut size),
+                GC_ERR_INVALID_HANDLE
+            );
+        }
+
+        let mut h_ev: EventHandle = ptr::null_mut();
+        assert_eq!(
+            GCRegisterEvent(h_ds, EVENT_REMOTE_DEVICE, &mut h_ev),
+            GC_ERR_INVALID_HANDLE
+        );
+        assert_eq!(
+            GCUnregisterEvent(h_ds, EVENT_REMOTE_DEVICE),
+            GC_ERR_INVALID_HANDLE
+        );
+        assert_eq!(
+            GCRegisterEvent(ptr::null_mut(), EVENT_NEW_BUFFER, &mut h_ev),
+            GC_ERR_INVALID_HANDLE
+        );
+        // Correct module type with unsupported event id -> NOT_IMPLEMENTED.
+        assert_eq!(
+            GCRegisterEvent(h_ds, 0 /* EVENT_ERROR */, &mut h_ev),
+            GC_ERR_NOT_IMPLEMENTED
+        );
+
+        close_handle_tree(h_ds);
+        device.close();
+        if !was_init {
+            LIB_INITIALIZED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn abi_dei_register_info_and_event_data_value() {
+        let _serial = abi_test_lock();
+        let was_init = ensure_lib_init();
+
+        let tl = crate::cti::TlSystem::new(Vec::new());
+        let iface = crate::cti::U3vInterface::new_template("root0", "root0", &tl);
+        let ctrl = crate::usbio::mock::MockGenCp::new();
+        let eirm = 0x20_000;
+        ctrl.set_reg(eirm + packets::eirm::MAX_EVENT_TRANSFER_LENGTH, 1000);
+        let event_pipe = Arc::new(crate::usbio::mock::ScriptPipe::new(512, vec![]));
+        let event_dyn: Arc<dyn crate::usbio::UsbPipe> = event_pipe.clone();
+        let mut device =
+            crate::cti::make_test_device(ctrl.clone(), None, Some(event_dyn), Some(eirm));
+        Arc::get_mut(&mut device).expect("unique device").parent = Arc::downgrade(&iface);
+        let h_dev = to_handle(device.clone());
+
+        // Device event id on Device handle: registered.
+        let mut h_ev: EventHandle = ptr::null_mut();
+        assert_eq!(
+            GCRegisterEvent(h_dev, EVENT_REMOTE_DEVICE, &mut h_ev),
+            GC_ERR_SUCCESS
+        );
+        // Duplicate registration -> RESOURCE_IN_USE.
+        let mut h_ev_dup: EventHandle = ptr::null_mut();
+        assert_eq!(
+            GCRegisterEvent(h_dev, EVENT_REMOTE_DEVICE, &mut h_ev_dup),
+            GC_ERR_RESOURCE_IN_USE
+        );
+        // Device event id on DS event type mismatch is covered in the other test.
+
+        // EVENT_SIZE_MAX / EVENT_INFO_DATA_SIZE_MAX use actual DEI buffer size.
+        let mut ptype: InfoDataType = 0;
+        let mut size = std::mem::size_of::<usize>();
+        let mut max_sz: usize = 0;
+        assert_eq!(
+            EventGetInfo(
+                h_ev,
+                EVENT_SIZE_MAX,
+                &mut ptype,
+                (&mut max_sz as *mut usize).cast(),
+                &mut size
+            ),
+            GC_ERR_SUCCESS
+        );
+        assert_eq!(max_sz, 1024); // align_request(1000, 512)
+        max_sz = 0;
+        size = std::mem::size_of::<usize>();
+        assert_eq!(
+            EventGetInfo(
+                h_ev,
+                EVENT_INFO_DATA_SIZE_MAX,
+                &mut ptype,
+                (&mut max_sz as *mut usize).cast(),
+                &mut size
+            ),
+            GC_ERR_SUCCESS
+        );
+        assert_eq!(max_sz, 1024);
+
+        // Pump delivers an event; EventGetData returns the encoded U3VE
+        // packet (existing layout kept), EventGetDataInfo(EVENT_DATA_VALUE)
+        // returns the exact event-port SCD from address 0 with no padding.
+        let original = packets::EventPacket {
+            event_id: 0x1234,
+            timestamp: 0xABCD,
+            data: vec![0xCA, 0xFE, 0xBA, 0xBE, 0x01],
+        };
+        let mut wire = packets::encode_event(&original);
+        wire.resize(512, 0x77); // MPS tail padding on the wire
+        event_pipe.push(crate::usbio::mock::MockStep::Bytes(wire.clone()));
+
+        let mut got = vec![0u8; 1024];
+        size = got.len();
+        assert_eq!(
+            EventGetData(h_ev, got.as_mut_ptr().cast(), &mut size, 2000),
+            GC_ERR_SUCCESS
+        );
+        assert_eq!(size, packets::encode_event(&original).len());
+        got.truncate(size);
+
+        // Size query for EVENT_DATA_VALUE, then full read.
+        let mut scd_size: usize = 0;
+        assert_eq!(
+            EventGetDataInfo(
+                h_ev,
+                got.as_ptr().cast(),
+                got.len(),
+                1,
+                &mut ptype,
+                ptr::null_mut(),
+                &mut scd_size
+            ),
+            GC_ERR_SUCCESS
+        );
+        assert_eq!(ptype, INFO_DATATYPE_BUFFER);
+        assert_eq!(scd_size, 12 + original.data.len());
+        let mut scd = vec![0u8; scd_size];
+        size = scd.len();
+        assert_eq!(
+            EventGetDataInfo(
+                h_ev,
+                got.as_ptr().cast(),
+                got.len(),
+                1,
+                &mut ptype,
+                scd.as_mut_ptr().cast(),
+                &mut size
+            ),
+            GC_ERR_SUCCESS
+        );
+        assert_eq!(size, scd_size);
+        let expected_scd = packets::encode_event(&original);
+        assert_eq!(&scd[..], &expected_scd[packets::CMD_OVERHEAD..]);
+
+        // EVENT_DATA_ID string and NUMID numeric.
+        let mut idbuf = [0u8; 16];
+        size = idbuf.len();
+        assert_eq!(
+            EventGetDataInfo(
+                h_ev,
+                got.as_ptr().cast(),
+                got.len(),
+                0,
+                &mut ptype,
+                idbuf.as_mut_ptr().cast(),
+                &mut size
+            ),
+            GC_ERR_SUCCESS
+        );
+        assert_eq!(
+            unsafe { c_str(idbuf.as_ptr() as *const c_char) },
+            Some("1234")
+        );
+        let mut numid: u64 = 0;
+        size = 8;
+        assert_eq!(
+            EventGetDataInfo(
+                h_ev,
+                got.as_ptr().cast(),
+                got.len(),
+                2,
+                &mut ptype,
+                (&mut numid as *mut u64).cast(),
+                &mut size
+            ),
+            GC_ERR_SUCCESS
+        );
+        assert_eq!(numid, 0x1234);
+
+        assert_eq!(
+            GCUnregisterEvent(h_dev, EVENT_REMOTE_DEVICE),
+            GC_ERR_SUCCESS
+        );
+        assert_eq!(ctrl.reg(eirm + packets::eirm::EI_CONTROL), 0);
+        close_handle_tree(h_ev);
+        close_handle_tree(h_dev);
+        device.close();
+        if !was_init {
+            LIB_INITIALIZED.store(false, Ordering::SeqCst);
+        }
     }
 }

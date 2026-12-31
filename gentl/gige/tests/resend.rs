@@ -23,6 +23,7 @@ use gentl_gige::*;
 use gentl_simulator::{SimCamera, SimConfig, StreamConfig, StreamingProtocol};
 
 const MAC: [u8; 6] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x88];
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 const DEVICE_ID: &str = "00:11:22:33:44:88";
 const FRAMES_TO_CHECK: usize = 10;
 const NUM_BUFFERS: usize = 4;
@@ -58,6 +59,7 @@ fn check_payload(buf: &[u8], block_id: u64) {
 
 #[test]
 fn packet_resend_recovers_dropped_payloads_end_to_end() {
+    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cam = SimCamera::with_stream(
         SimConfig {
             mac: MAC,

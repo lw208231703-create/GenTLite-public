@@ -73,7 +73,23 @@ pub const REG_USER_SET_LOAD: u32 = USER_BASE + 36;
 pub const REG_TEST_EVENT_ID: u32 = USER_BASE + 40;
 pub const REG_TEST_EVENT_DATA_LEN: u32 = USER_BASE + 44;
 pub const REG_TEST_EVENT_TRIGGER: u32 = USER_BASE + 48;
-const USER_LEN: u32 = 52;
+/// SFNC PayloadSize (bytes, RO): kept in sync with Width/Height/PixelFormat
+/// using the same byte formula as the emitter's image length.
+pub const REG_PAYLOAD_SIZE: u32 = USER_BASE + 52;
+const USER_LEN: u32 = 56;
+
+fn sync_payload_size_word(user: &mut [u8]) {
+    let w = u32::from_be_bytes(user[0..4].try_into().expect("width"));
+    let h = u32::from_be_bytes(user[4..8].try_into().expect("height"));
+    let pf = u32::from_be_bytes(user[8..12].try_into().expect("pf"));
+    let bpp: u64 = match pf {
+        0x0110_0003 | 0x0110_0005 | 0x0110_0007 => 2,
+        _ => 1,
+    };
+    let payload = (u64::from(w) * u64::from(h) * bpp).min(1 << 31) as u32;
+    let off = (REG_PAYLOAD_SIZE - USER_BASE) as usize;
+    user[off..off + 4].copy_from_slice(&payload.to_be_bytes());
+}
 
 /// Base address of the embedded GenICam XML blob.
 pub const XML_BASE: u32 = 0x0010_0000;
@@ -563,6 +579,7 @@ impl SimRegMap {
         i.user[4..8].copy_from_slice(&self.stream.height.to_be_bytes());
         i.user[8..12].copy_from_slice(&self.stream.pixel_format.to_be_bytes());
         i.user[12..16].copy_from_slice(&10_000.0f32.to_be_bytes());
+        sync_payload_size_word(&mut i.user);
     }
 
     /// Bootstrap slot containing the 4-byte range, if any.
@@ -831,6 +848,9 @@ impl DeviceHandler for SimRegMap {
             return Ok(());
         }
         if addr >= USER_BASE && addr + 4 <= USER_BASE + USER_LEN {
+            if addr == REG_PAYLOAD_SIZE {
+                return Err(GEV_STATUS_WRITE_PROTECT);
+            }
             // SFNC features with real semantics on the user register area:
             // UserSetSave/Load snapshot and restore the whole feature set,
             // and the image generator reads TestPattern/ReverseX/ReverseY at
@@ -858,6 +878,7 @@ impl DeviceHandler for SimRegMap {
                     if value != 0 && selector == 1 {
                         let saved = i.user_saved;
                         i.user = saved;
+                        sync_payload_size_word(&mut i.user);
                     }
                     i.user[(addr - USER_BASE) as usize..(addr - USER_BASE + 4) as usize]
                         .copy_from_slice(&0u32.to_be_bytes());
@@ -881,6 +902,7 @@ impl DeviceHandler for SimRegMap {
             }
             i.user[(addr - USER_BASE) as usize..(addr - USER_BASE + 4) as usize]
                 .copy_from_slice(&value.to_be_bytes());
+            sync_payload_size_word(&mut i.user);
             if addr == REG_TEST_EVENT_TRIGGER {
                 // Self-clearing trigger: fire one event on the open message
                 // channel (device-side test source, §17.1/§17.2).
@@ -1332,6 +1354,25 @@ mod tests {
             b"<?xml version=\"1.0\"?><fake/>",
             crate::StreamConfig::default(),
         )
+    }
+
+    #[test]
+    fn payload_size_register_tracks_roi_and_is_read_only() {
+        let m = test_map();
+        let init_w = m.read_reg(REG_WIDTH).unwrap();
+        let init_h = m.read_reg(REG_HEIGHT).unwrap();
+        assert_eq!(m.read_reg(REG_PAYLOAD_SIZE).unwrap(), init_w * init_h);
+        m.write_reg(REG_WIDTH, 320).unwrap();
+        m.write_reg(REG_HEIGHT, 200).unwrap();
+        m.write_reg(REG_PIXEL_FORMAT, 0x0110_0007).unwrap();
+        assert_eq!(m.read_reg(REG_PAYLOAD_SIZE).unwrap(), 320 * 200 * 2);
+        assert_eq!(
+            m.write_reg(REG_PAYLOAD_SIZE, 123),
+            Err(GEV_STATUS_WRITE_PROTECT)
+        );
+        assert_eq!(m.read_reg(REG_PAYLOAD_SIZE).unwrap(), 320 * 200 * 2);
+        let raw = m.read_mapped(REG_PAYLOAD_SIZE, 4).unwrap();
+        assert_eq!(u32::from_be_bytes(raw.try_into().unwrap()), 320 * 200 * 2);
     }
 
     #[test]

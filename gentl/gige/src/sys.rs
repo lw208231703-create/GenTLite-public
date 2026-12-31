@@ -228,6 +228,117 @@ pub(crate) fn set_recv_buffer(socket: &UdpSocket, kb: usize) -> usize {
     if r != 0 { 0 } else { actual.max(0) as usize }
 }
 
+/// IPv4 MTU (total IP packet bytes, including the 20-byte IP header) of the
+/// interface owning `local_ip`. Returns None when the interface is not
+/// found or the OS query fails; callers then assume the 1500-byte default.
+#[cfg(windows)]
+pub(crate) fn nic_ipv4_mtu(local_ip: Ipv4Addr) -> Option<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_UNICAST_ADDRESS_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    unsafe {
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut size: u32 = 0;
+        let r = GetAdaptersAddresses(
+            AF_INET as u32,
+            flags,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut size,
+        );
+        if r != 0 && r != windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW {
+            return None;
+        }
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetAdaptersAddresses(
+            AF_INET as u32,
+            flags,
+            std::ptr::null(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        ) != 0
+        {
+            return None;
+        }
+        let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !cur.is_null() {
+            let a = &*cur;
+            cur = a.Next;
+            let mut ua = a.FirstUnicastAddress;
+            while !ua.is_null() {
+                let u: &IP_ADAPTER_UNICAST_ADDRESS_LH = &*ua;
+                ua = u.Next;
+                let sa = u.Address.lpSockaddr as *const SOCKADDR_IN;
+                if sa.is_null() || (*sa).sin_family != AF_INET {
+                    continue;
+                }
+                let ip = Ipv4Addr::from(u32::from_be((*sa).sin_addr.S_un.S_addr));
+                if ip == local_ip {
+                    return (a.Mtu > 0).then_some(a.Mtu);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Unix side of [`nic_ipv4_mtu`]: match `local_ip` through `getifaddrs`
+/// (loopback included — a loopback stream target legitimately uses lo's
+/// larger MTU), then `ioctl(SIOCGIFMTU)` on a temporary datagram socket.
+#[cfg(unix)]
+pub(crate) fn nic_ipv4_mtu(local_ip: Ipv4Addr) -> Option<u32> {
+    let mut ifname: Option<std::ffi::CString> = None;
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 || head.is_null() {
+            return None;
+        }
+        let mut cur = head;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            cur = ifa.ifa_next;
+            if ifa.ifa_addr.is_null() || (*ifa.ifa_addr).sa_family as i32 != libc::AF_INET {
+                continue;
+            }
+            let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+            if Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)) == local_ip && !ifa.ifa_name.is_null()
+            {
+                ifname = Some(std::ffi::CString::from(
+                    std::ffi::CStr::from_ptr(ifa.ifa_name),
+                ));
+                break;
+            }
+        }
+        libc::freeifaddrs(head);
+    }
+
+    let name = ifname?;
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        if fd < 0 {
+            return None;
+        }
+        let mut req: libc::ifreq = std::mem::zeroed();
+        let name_bytes = name.as_bytes_with_nul();
+        let n = name_bytes.len().min(libc::IFNAMSIZ);
+        for (dst, src) in req.ifr_name.iter_mut().zip(name_bytes.iter()).take(n) {
+            *dst = *src as libc::c_char;
+        }
+        let r = libc::ioctl(fd, libc::SIOCGIFMTU, &mut req);
+        libc::close(fd);
+        if r != 0 || req.ifr_ifru.ifru_mtu <= 0 {
+            return None;
+        }
+        Some(req.ifr_ifru.ifru_mtu as u32)
+    }
+}
+
 /// Bind the calling thread to the CPU set in `mask` (bit i = CPU i), best
 /// effort: an out-of-range mask fails silently and the thread keeps its
 /// default placement. QoI: the spec is silent on host thread placement

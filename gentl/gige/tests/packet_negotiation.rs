@@ -164,7 +164,13 @@ fn packet_size_negotiation_end_to_end() {
         read_port(port_h, u64::from(registers::SCPS0), &mut scps0),
         GC_ERR_SUCCESS
     );
-    let scps_total = registers::scps_packet_size(u32::from_be_bytes(scps0));
+    let raw_scps = u32::from_be_bytes(scps0);
+    let scps_total = registers::scps_packet_size(raw_scps);
+    assert_eq!(
+        raw_scps & registers::SCPS_FIRE_TEST_PACKET,
+        0,
+        "SCPS0 must have fire_test_packet cleared after negotiation"
+    );
     assert!(
         (1500..=65_535).contains(&scps_total),
         "negotiated SCPS0 total {scps_total} in [1500, 65535] (factory default 1448 would mean no negotiation happened)"
